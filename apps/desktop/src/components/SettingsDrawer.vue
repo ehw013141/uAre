@@ -183,7 +183,7 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
       <span class="text-[14px] font-semibold text-ink">设置</span>
       <button
         type="button"
-        class="flex h-8 w-8 items-center justify-center rounded-full text-[18px] leading-none text-muted hover:bg-canvas hover:text-ink"
+        class="flex h-8 w-8 items-center justify-center rounded-[var(--radius-sm)] text-[18px] leading-none text-muted hover:bg-canvas hover:text-ink"
         aria-label="关闭设置"
         @click="emit('close')"
       >
@@ -199,7 +199,7 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
             v-for="agent in presets"
             :key="agent.id"
             type="button"
-            class="flex w-full items-center gap-3 rounded-[14px] border px-3 py-2.5 text-left transition-colors"
+            class="flex w-full items-center gap-3 rounded-[var(--radius-lg)] border px-3 py-2.5 text-left transition-colors"
             :class="
               agent.id === activeId
                 ? 'border-accent bg-canvas'
@@ -208,7 +208,7 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
             @click="chooseAgent(agent)"
           >
             <span
-              class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[14px] font-semibold"
+              class="flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-md)] text-[14px] font-semibold"
               :class="
                 agent.id === activeId ? 'bg-accent text-white' : 'bg-canvas text-ink'
               "
@@ -220,7 +220,7 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
                 <span class="text-[13px] font-medium text-ink">{{ agent.name }}</span>
                 <span
                   v-if="agent.id === activeId"
-                  class="rounded-full bg-accent px-1.5 py-0.5 text-[10px] text-white"
+                  class="rounded-[var(--radius-xs)] bg-accent px-1.5 py-0.5 text-[10px] text-white"
                   >当前</span
                 >
               </span>
@@ -239,12 +239,12 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
 
       <section>
         <h2 class="mb-2 text-[12px] font-medium text-muted">模型与思考深度</h2>
-        <div class="rounded-[14px] border border-line bg-white p-3">
+        <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
           <label class="mb-1 block text-[11px] text-muted" for="drawer-preset">服务商</label>
           <select
             id="drawer-preset"
             v-model="presetId"
-            class="mb-2 w-full rounded-[10px] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-accent"
+            class="mb-2 w-full rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-accent"
             :disabled="connecting"
           >
             <option v-for="item in providerOptions" :key="item.id" :value="item.id">
@@ -260,7 +260,7 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
             autocomplete="off"
             spellcheck="false"
             placeholder="https://..."
-            class="mb-2 w-full rounded-[10px] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
+            class="mb-2 w-full rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
             :disabled="connecting"
           />
 
@@ -272,7 +272,7 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
             autocomplete="off"
             spellcheck="false"
             placeholder="例如 deepseek-flash"
-            class="mb-2 w-full rounded-[10px] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
+            class="mb-2 w-full rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
             :disabled="connecting"
           />
 
@@ -283,26 +283,26 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
             type="password"
             autocomplete="off"
             placeholder="重新连接时填写"
-            class="mb-2.5 w-full rounded-[10px] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
+            class="mb-2.5 w-full rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
             :disabled="connecting"
           />
 
           <p
             v-if="connectError"
-            class="mb-2 rounded-[10px] bg-[#FEF2F2] px-2.5 py-1.5 text-[11px] leading-relaxed text-[#B91C1C]"
+            class="mb-2 rounded-[var(--radius-sm)] bg-[#FEF2F2] px-2.5 py-1.5 text-[11px] leading-relaxed text-[#B91C1C]"
           >
             {{ connectError }}
           </p>
           <p
             v-if="connectOk"
-            class="mb-2 rounded-[10px] bg-[#ECFDF5] px-2.5 py-1.5 text-[11px] leading-relaxed text-[#047857]"
+            class="mb-2 rounded-[var(--radius-sm)] bg-[#ECFDF5] px-2.5 py-1.5 text-[11px] leading-relaxed text-[#047857]"
           >
             {{ connectOk }}
           </p>
 
           <button
             type="button"
-            class="flex h-8 w-full items-center justify-center gap-1.5 rounded-[10px] bg-accent text-[12px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-60"
+            class="flex h-8 w-full items-center justify-center gap-1.5 rounded-[var(--radius-sm)] bg-accent text-[12px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-60"
             :disabled="connecting"
             @click="connectProvider"
           >
@@ -315,12 +315,12 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
 
           <div class="mt-3 border-t border-line pt-3">
             <p class="mb-2 text-[11px] text-muted">思考深度</p>
-            <div class="grid grid-cols-4 gap-1 rounded-[10px] bg-canvas p-1">
+            <div class="grid grid-cols-4 gap-1 rounded-[var(--radius-sm)] bg-canvas p-1">
               <button
                 v-for="item in efforts"
                 :key="item.value"
                 type="button"
-                class="rounded-[8px] py-1.5 text-[12px] transition-colors"
+                class="rounded-[var(--radius-sm)] py-1.5 text-[12px] transition-colors"
                 :class="
                   effort === item.value
                     ? 'bg-white font-medium text-ink shadow-[0_1px_2px_rgba(16,24,40,0.08)]'
@@ -342,7 +342,7 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
 
       <section>
         <h2 class="mb-2 text-[12px] font-medium text-muted">提醒设置</h2>
-        <div class="divide-y divide-line rounded-[14px] border border-line bg-white px-3">
+        <div class="divide-y divide-line rounded-[var(--radius-lg)] border border-line bg-white px-3">
           <div v-for="row in notifyRows" :key="row.key" class="flex items-center gap-3 py-2.5">
             <div class="min-w-0 flex-1">
               <p class="text-[13px] text-ink">{{ row.label }}</p>
@@ -353,13 +353,13 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
               role="switch"
               :aria-checked="notify[row.key]"
               :aria-label="row.label"
-              class="relative h-6 w-11 shrink-0 rounded-full transition-colors"
+              class="relative h-6 w-11 shrink-0 rounded-[var(--radius-sm)] transition-colors"
               :class="notify[row.key] ? 'bg-accent' : 'bg-line'"
               :disabled="savingNotify"
               @click="toggleNotify(row.key)"
             >
               <span
-                class="absolute top-0.5 left-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform"
+                class="absolute top-0.5 left-0.5 h-5 w-5 rounded-[var(--radius-xs)] bg-white shadow transition-transform"
                 :class="notify[row.key] ? 'translate-x-5' : 'translate-x-0'"
               ></span>
             </button>
@@ -371,7 +371,7 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
         <h2 class="mb-2 text-[12px] font-medium text-muted">本地数据</h2>
         <button
           type="button"
-          class="flex h-9 w-full items-center justify-center rounded-[10px] border border-line bg-white text-[12px] font-medium text-ink transition-colors hover:bg-canvas"
+          class="flex h-9 w-full items-center justify-center rounded-[var(--radius-sm)] border border-line bg-white text-[12px] font-medium text-ink transition-colors hover:bg-canvas"
           @click="openDataDir"
         >
           打开数据文件夹

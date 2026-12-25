@@ -85,6 +85,14 @@ export interface StagedAttachment {
   preview_data_url?: string | null;
 }
 
+export type AttachmentFilter = "all" | "image" | "pdf" | "text";
+
+export interface PickAttachmentsResult {
+  staged: StagedAttachment[];
+  errors: string[];
+  cancelled: boolean;
+}
+
 export interface MemoryRevision {
   id: string;
   agent_id: string;
@@ -223,6 +231,8 @@ export const api = {
     invoke<StagedAttachment>("stage_attachment_file", { path }),
   stagePastedImage: (dataUrl: string) =>
     invoke<StagedAttachment>("stage_pasted_image", { dataUrl }),
+  pickAndStageAttachments: (filter: AttachmentFilter) =>
+    invoke<PickAttachmentsResult>("pick_and_stage_attachments", { filter }),
   readAttachmentPreview: (attachmentId: string) =>
     invoke<string>("read_attachment_preview", { attachmentId }),
   memory: (agentId: string) => invoke<MemoryState>("get_memory", { agentId }),

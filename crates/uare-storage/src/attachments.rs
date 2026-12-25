@@ -24,12 +24,12 @@ pub const STAGING_DIR: &str = "_staging";
 pub const SCANNED_PDF_MESSAGE: &str =
     "这份 PDF 像是纯图片扫描件，暂时读不出文字，建议把关键页截图粘贴给我看";
 
-const TEXT_EXTENSIONS: &[&str] = &[
+pub const TEXT_EXTENSIONS: &[&str] = &[
     "md", "txt", "csv", "json", "toml", "yaml", "yml", "log", "rs", "ts", "tsx", "js", "jsx",
     "vue", "py", "java", "c", "h", "cpp", "hpp", "cs", "go", "rb", "php", "sh", "ps1", "bat",
     "html", "css", "scss", "xml", "sql", "ini", "cfg", "conf",
 ];
-const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StagedAttachment {

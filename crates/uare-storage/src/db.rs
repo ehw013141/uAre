@@ -105,13 +105,111 @@ pub fn preview_text(text: &str) -> String {
     truncate_chars(text, PREVIEW_MAX_CHARS)
 }
 
+fn parse_link(chars: &[char], open: usize) -> Option<(String, usize)> {
+    if chars.get(open) != Some(&'[') {
+        return None;
+    }
+    let mut close = open + 1;
+    while close < chars.len() && chars[close] != ']' {
+        if chars[close] == '[' {
+            return None;
+        }
+        close += 1;
+    }
+    if close >= chars.len() || chars.get(close + 1) != Some(&'(') {
+        return None;
+    }
+    let mut end = close + 2;
+    while end < chars.len() && chars[end] != ')' {
+        if chars[end] == '(' {
+            return None;
+        }
+        end += 1;
+    }
+    if end >= chars.len() {
+        return None;
+    }
+    let label: String = chars[open + 1..close].iter().collect();
+    Some((label, end + 1))
+}
+
+fn strip_markdown_links(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::new();
+    let mut idx = 0;
+    while idx < chars.len() {
+        let is_image = chars[idx] == '!' && chars.get(idx + 1) == Some(&'[');
+        if is_image {
+            if let Some((_, end)) = parse_link(&chars, idx + 1) {
+                out.push_str("[图片]");
+                idx = end;
+                continue;
+            }
+        }
+        if chars[idx] == '[' {
+            if let Some((label, end)) = parse_link(&chars, idx) {
+                out.push_str(&label);
+                idx = end;
+                continue;
+            }
+        }
+        out.push(chars[idx]);
+        idx += 1;
+    }
+    out
+}
+
+fn strip_line_prefix(mut line: &str) -> &str {
+    line = line.trim_start();
+    loop {
+        if let Some(rest) = line.strip_prefix('#') {
+            line = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('>') {
+            line = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("- ") {
+            line = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("* ") {
+            line = rest.trim_start();
+            continue;
+        }
+        break;
+    }
+    line
+}
+
+fn strip_inline_markers(text: &str) -> String {
+    let mut out = text
+        .replace("**", "")
+        .replace("__", "")
+        .replace("~~", "")
+        .replace('`', "");
+    out.retain(|c| c != '*');
+    out
+}
+
+pub fn sanitize_preview_text(text: &str) -> String {
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| strip_inline_markers(&strip_markdown_links(strip_line_prefix(line))))
+        .collect();
+    let joined = lines.join(" ");
+    truncate_chars(&joined, PREVIEW_MAX_CHARS)
+}
+
 fn map_conversation(row: &Row<'_>) -> rusqlite::Result<Conversation> {
+    let preview: String = row.get(4)?;
     Ok(Conversation {
         id: row.get(0)?,
         agent_id: row.get(1)?,
         agent_name: row.get(2)?,
         title: row.get(3)?,
-        last_message_preview: row.get(4)?,
+        last_message_preview: sanitize_preview_text(&preview),
         pinned: row.get::<_, i64>(5)? != 0,
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
@@ -340,7 +438,7 @@ impl ChatDb {
             agent_id: agent_id.to_string(),
             agent_name: agent_name.to_string(),
             title: agent_name.to_string(),
-            last_message_preview: preview_text(greeting),
+            last_message_preview: sanitize_preview_text(greeting),
             pinned: false,
             created_at: now,
             updated_at: now,
@@ -648,7 +746,7 @@ impl ChatDb {
             params![conversation_id, content, now],
         )?;
         let message_id = tx.last_insert_rowid();
-        let preview = preview_text(content);
+        let preview = sanitize_preview_text(content);
         tx.execute(
             "UPDATE conversations
              SET last_message_preview = ?1, updated_at = ?2
@@ -687,7 +785,7 @@ impl ChatDb {
             params![conversation_id, content, now],
         )?;
         let message_id = tx.last_insert_rowid();
-        let preview = preview_text(content);
+        let preview = sanitize_preview_text(content);
         let bump = i64::from(increment_unread);
         tx.execute(
             "UPDATE conversations
@@ -1033,6 +1131,33 @@ mod tests {
             vec![b.id.clone()]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_preview_text_strips_markdown_markers_and_keeps_chinese_intact() {
+        assert_eq!(
+            sanitize_preview_text("一拳超人的男主角叫**埼玉**"),
+            "一拳超人的男主角叫埼玉"
+        );
+        let messy = "# 标题\n**重点**内容带`行内代码`和[链接](https://example.com/a)\n- 列表项 ~~旧~~\n> 引用\n![图](https://x/y.png)";
+        let cleaned = sanitize_preview_text(messy);
+        assert_eq!(
+            cleaned,
+            "标题 重点内容带行内代码和链接 列表项 旧 引用 [图片]"
+        );
+        assert!(!cleaned.contains('#'));
+        assert!(!cleaned.contains('*'));
+        assert!(!cleaned.contains('`'));
+        assert!(!cleaned.contains('\n'));
+        assert!(!cleaned.contains("example.com"));
+
+        let long = sanitize_preview_text(&"汉字".repeat(40));
+        assert!(long.ends_with('…'));
+        assert_eq!(long.chars().count(), PREVIEW_MAX_CHARS + 1);
+        assert!(long
+            .trim_end_matches('…')
+            .chars()
+            .all(|c| c == '汉' || c == '字'));
     }
 
     #[test]

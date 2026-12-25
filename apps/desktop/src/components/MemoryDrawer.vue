@@ -177,10 +177,10 @@ function onAddKeydown(event: KeyboardEvent, category: CategoryDef["key"]) {
       <span v-if="memory" class="text-[11px] text-muted">记忆空间 {{ memory.percent }}%</span>
     </div>
 
-    <div v-if="memory" class="rounded-[14px] border border-line bg-white p-3">
-      <div class="h-1.5 w-full overflow-hidden rounded-full bg-canvas">
+    <div v-if="memory" class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
+      <div class="h-1.5 w-full overflow-hidden rounded-[var(--radius-xs)] bg-canvas">
         <div
-          class="h-full rounded-full transition-all duration-300"
+          class="h-full rounded-[var(--radius-xs)] transition-all duration-300"
           :style="{ width: `${Math.min(memory.percent, 100)}%`, backgroundColor: progressColor }"
         ></div>
       </div>
@@ -196,13 +196,13 @@ function onAddKeydown(event: KeyboardEvent, category: CategoryDef["key"]) {
           role="switch"
           :aria-checked="memory.auto_remember"
           aria-label="自动记住重要信息"
-          class="relative h-6 w-11 shrink-0 rounded-full transition-colors"
+          class="relative h-6 w-11 shrink-0 rounded-[var(--radius-sm)] transition-colors"
           :class="memory.auto_remember ? 'bg-accent' : 'bg-line'"
           :disabled="saving"
           @click="toggleAuto"
         >
           <span
-            class="absolute top-0.5 left-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform"
+            class="absolute top-0.5 left-0.5 h-5 w-5 rounded-[var(--radius-xs)] bg-white shadow transition-transform"
             :class="memory.auto_remember ? 'translate-x-5' : 'translate-x-0'"
           ></span>
         </button>
@@ -212,12 +212,12 @@ function onAddKeydown(event: KeyboardEvent, category: CategoryDef["key"]) {
     <p v-else-if="loading" class="mt-2 text-[11px] text-muted">正在读取记忆…</p>
 
     <div v-if="memory" class="mt-3 space-y-3">
-      <div v-for="category in categories" :key="category.key" class="rounded-[14px] border border-line bg-white p-3">
+      <div v-for="category in categories" :key="category.key" class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
         <div class="mb-2 flex items-center justify-between">
           <p class="text-[12px] font-medium text-ink">{{ category.label }}</p>
           <button
             type="button"
-            class="rounded-full px-2 py-0.5 text-[11px] text-accent transition-colors hover:bg-canvas disabled:opacity-50"
+            class="rounded-[var(--radius-sm)] px-2 py-0.5 text-[11px] text-accent transition-colors hover:bg-canvas disabled:opacity-50"
             :disabled="saving"
             @click="startAdd(category.key)"
           >
@@ -238,13 +238,13 @@ function onAddKeydown(event: KeyboardEvent, category: CategoryDef["key"]) {
               <input
                 v-model="editingText"
                 type="text"
-                class="min-w-0 flex-1 rounded-[8px] border border-accent bg-canvas px-2 py-1 text-[12px] text-ink outline-none"
+                class="min-w-0 flex-1 rounded-[var(--radius-sm)] border border-accent bg-canvas px-2 py-1 text-[12px] text-ink outline-none"
                 :disabled="saving"
                 @keydown="onEditKeydown($event, category.key, index)"
                 @blur="commitEdit(category.key, index)"
               />
             </div>
-            <div v-else class="group flex items-start gap-1.5 rounded-[8px] px-1.5 py-1 hover:bg-canvas">
+            <div v-else class="group flex items-start gap-1.5 rounded-[var(--radius-sm)] px-1.5 py-1 hover:bg-canvas">
               <button
                 type="button"
                 class="min-w-0 flex-1 text-left text-[12px] leading-relaxed text-ink"
@@ -255,7 +255,7 @@ function onAddKeydown(event: KeyboardEvent, category: CategoryDef["key"]) {
               </button>
               <button
                 type="button"
-                class="shrink-0 rounded-full px-1 text-[11px] leading-[18px] text-muted opacity-0 transition-opacity hover:text-[#B91C1C] group-hover:opacity-100"
+                class="shrink-0 rounded-[var(--radius-xs)] px-1 text-[11px] leading-[18px] text-muted opacity-0 transition-opacity hover:text-[#B91C1C] group-hover:opacity-100"
                 :aria-label="`删除：${item}`"
                 :disabled="saving"
                 @click="removeItem(category.key, index)"
@@ -271,7 +271,7 @@ function onAddKeydown(event: KeyboardEvent, category: CategoryDef["key"]) {
             v-model="addingText"
             type="text"
             placeholder="写点想让我记住的事…"
-            class="min-w-0 flex-1 rounded-[8px] border border-accent bg-canvas px-2 py-1 text-[12px] text-ink outline-none placeholder:text-muted/60"
+            class="min-w-0 flex-1 rounded-[var(--radius-sm)] border border-accent bg-canvas px-2 py-1 text-[12px] text-ink outline-none placeholder:text-muted/60"
             :disabled="saving"
             @keydown="onAddKeydown($event, category.key)"
             @blur="commitAdd(category.key)"

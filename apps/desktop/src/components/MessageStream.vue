@@ -121,13 +121,13 @@ defineExpose({ scrollToBottom });
       >
         <template v-if="message.role === 'assistant'">
           <span
-            class="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold text-white"
+            class="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-md)] text-[11px] font-semibold text-white"
             :style="{ backgroundColor: avatarColor(agent.id) }"
           >
             {{ agent.name.slice(0, 1) }}
           </span>
           <div
-            class="max-w-[78%] rounded-[14px] border border-line bg-white px-3.5 py-2.5 text-[14px] leading-relaxed text-ink"
+            class="max-w-[78%] rounded-[var(--radius-md)] rounded-tl-[4px] border border-line bg-white px-3.5 py-2.5 text-[14px] leading-relaxed text-ink"
           >
             <div v-if="message.content" class="md-body" v-html="renderMarkdown(message.content)"></div>
             <div v-else-if="message.streaming" class="flex items-center gap-2 text-[12px] text-muted">
@@ -142,7 +142,7 @@ defineExpose({ scrollToBottom });
         </template>
         <div
           v-else
-          class="flex max-w-[78%] flex-col items-end gap-1.5 rounded-[14px] bg-accent px-3.5 py-2.5 text-[14px] leading-relaxed whitespace-pre-wrap text-white"
+          class="flex max-w-[78%] flex-col items-end gap-1.5 rounded-[var(--radius-md)] rounded-tr-[4px] bg-accent px-3.5 py-2.5 text-[14px] leading-relaxed whitespace-pre-wrap text-white"
         >
           <div v-if="(message.attachments ?? []).some((item) => item.kind === 'image')" class="flex flex-wrap justify-end gap-1.5">
             <template v-for="item in message.attachments ?? []" :key="item.id">
@@ -150,7 +150,7 @@ defineExpose({ scrollToBottom });
                 v-if="item.kind === 'image' && previews[item.id]"
                 :src="previews[item.id]"
                 :alt="item.original_name"
-                class="attachment-thumb h-24 max-w-[180px] cursor-zoom-in rounded-[10px] border border-white/30 object-cover"
+                class="attachment-thumb h-24 max-w-[180px] cursor-zoom-in rounded-[var(--radius-md)] border border-white/30 object-cover"
               />
             </template>
           </div>
@@ -158,9 +158,9 @@ defineExpose({ scrollToBottom });
             <span
               v-for="item in (message.attachments ?? []).filter((entry) => entry.kind !== 'image')"
               :key="item.id"
-              class="inline-flex max-w-[220px] items-center gap-1 rounded-full bg-white/20 px-2.5 py-0.5 text-[11px] text-white"
+              class="inline-flex max-w-[220px] items-center gap-1 rounded-[var(--radius-md)] bg-white/20 px-2.5 py-0.5 text-[11px] text-white"
             >
-              <span class="shrink-0 rounded-full bg-white/25 px-1.5 text-[10px]">{{ fileLabel(item) }}</span>
+              <span class="shrink-0 rounded-[var(--radius-xs)] bg-white/25 px-1.5 text-[10px]">{{ fileLabel(item) }}</span>
               <span class="truncate">{{ item.original_name }}</span>
             </span>
           </div>
@@ -169,7 +169,7 @@ defineExpose({ scrollToBottom });
       </div>
       <div
         v-if="message.role === 'assistant' && revisionFor(message.messageId)"
-        class="ml-[38px] flex items-center gap-1.5 rounded-full bg-[#F2F4F7] px-2.5 py-0.5 text-[12px] leading-[18px] text-muted"
+        class="ml-[38px] flex items-center gap-1.5 rounded-[var(--radius-xs)] bg-[#F2F4F7] px-2.5 py-0.5 text-[12px] leading-[18px] text-muted"
       >
         <span class="max-w-[260px] truncate">已记住：{{ revisionFor(message.messageId)?.summary }}</span>
         <button
@@ -187,7 +187,7 @@ defineExpose({ scrollToBottom });
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6"
       @click="lightbox = null"
     >
-      <img :src="lightbox" alt="图片预览" class="max-h-[86vh] max-w-[86vw] rounded-[12px] object-contain" />
+      <img :src="lightbox" alt="图片预览" class="max-h-[86vh] max-w-[86vw] rounded-[var(--radius-lg)] object-contain" />
     </div>
   </main>
 </template>

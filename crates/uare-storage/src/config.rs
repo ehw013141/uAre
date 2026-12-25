@@ -22,6 +22,8 @@ pub struct Config {
     pub notifications: NotificationsConfig,
     #[serde(default)]
     pub memory: MemoryConfig,
+    #[serde(default)]
+    pub ui: UiConfig,
 }
 
 fn default_schema_version() -> u32 {
@@ -36,6 +38,7 @@ impl Default for Config {
             provider: ProviderConfig::default(),
             notifications: NotificationsConfig::default(),
             memory: MemoryConfig::default(),
+            ui: UiConfig::default(),
         }
     }
 }
@@ -181,6 +184,13 @@ impl Default for MemoryConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UiConfig {
+    #[serde(default)]
+    pub last_upload_dir: Option<String>,
+}
+
 pub fn config_path(data_dir: &Path) -> PathBuf {
     data_dir.join("config.toml")
 }
@@ -223,6 +233,13 @@ pub fn update_preferences(
 pub fn update_auto_remember(data_dir: &Path, enabled: bool) -> Result<Config, StorageError> {
     let mut cfg = load_config(data_dir)?;
     cfg.memory.auto_remember = enabled;
+    save_config(data_dir, &cfg)?;
+    Ok(cfg)
+}
+
+pub fn update_last_upload_dir(data_dir: &Path, dir: &str) -> Result<Config, StorageError> {
+    let mut cfg = load_config(data_dir)?;
+    cfg.ui.last_upload_dir = Some(dir.to_string());
     save_config(data_dir, &cfg)?;
     Ok(cfg)
 }
@@ -314,6 +331,45 @@ mod tests {
         assert!(reloaded.notifications.flash_enabled);
         assert!(!reloaded.notifications.toast_enabled);
         assert_eq!(reloaded.provider.model, "deepseek-flash");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_last_upload_dir_defaults_for_legacy_config_and_roundtrips() {
+        let legacy = r#"
+schema_version = 1
+
+[active]
+agent_id = "default"
+onboarding_completed = false
+
+[provider]
+preset = "deepseek"
+base_url = "https://api.deepseek.com"
+model = "deepseek-flash"
+reasoning_effort = "low"
+
+[notifications]
+sound_enabled = true
+flash_enabled = true
+toast_enabled = true
+
+[memory]
+auto_remember = true
+"#;
+        let parsed: Config = toml::from_str(legacy).unwrap();
+        assert!(parsed.ui.last_upload_dir.is_none());
+        assert_eq!(parsed, Config::default());
+
+        let dir = temp_dir("upload-dir");
+        save_config(&dir, &parsed).unwrap();
+        let updated = update_last_upload_dir(&dir, "D:\\pics").unwrap();
+        assert_eq!(updated.ui.last_upload_dir.as_deref(), Some("D:\\pics"));
+
+        let reloaded = load_config(&dir).unwrap();
+        assert_eq!(reloaded.ui.last_upload_dir.as_deref(), Some("D:\\pics"));
+        assert_eq!(reloaded, updated);
 
         let _ = fs::remove_dir_all(&dir);
     }

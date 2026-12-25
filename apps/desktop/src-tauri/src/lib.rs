@@ -15,6 +15,7 @@ use runtime::{AppState, GenerationRegistry, UiPresenceState, DEFAULT_MAX_CONCURR
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
@@ -98,6 +99,7 @@ pub fn run() {
             commands::hide_to_tray,
             commands::stage_attachment_file,
             commands::stage_pasted_image,
+            commands::pick_and_stage_attachments,
             commands::read_attachment_preview,
             commands::get_memory,
             commands::save_memory,

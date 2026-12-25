@@ -86,7 +86,7 @@ onMounted(init);
       <p class="text-[13px] leading-relaxed text-muted">{{ loadError }}</p>
       <button
         type="button"
-        class="rounded-[10px] bg-accent px-4 py-2 text-[13px] text-white"
+        class="rounded-[var(--radius-md)] bg-accent px-4 py-2 text-[13px] text-white"
         @click="init"
       >
         重试
@@ -110,7 +110,7 @@ onMounted(init);
       class="pointer-events-none fixed inset-x-0 bottom-20 z-50 flex justify-center px-6"
     >
       <span
-        class="rounded-full bg-accent/92 px-3.5 py-2 text-[12px] text-white shadow-[0_4px_12px_rgba(16,24,40,0.18)]"
+        class="rounded-[var(--radius-xs)] bg-accent/92 px-3.5 py-2 text-[12px] text-white shadow-[0_4px_12px_rgba(16,24,40,0.18)]"
       >
         {{ toast }}
       </span>

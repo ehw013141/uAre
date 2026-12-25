@@ -1,10 +1,11 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
 use uare_engine::memory_extractor::{extract_ops, should_extract};
 use uare_engine::prompt::{build_system_prompt, completes_onboarding};
 use uare_engine::{
@@ -21,6 +22,7 @@ use uare_storage::memory::{self, MemoryDoc, MEMORY_SOFT_LIMIT};
 use uare_storage::{
     bootstrap_app, load_config, save_config, test_and_save_provider as storage_test_and_save,
     update_auto_remember as storage_update_auto_remember,
+    update_last_upload_dir as storage_update_last_upload_dir,
     update_preferences as storage_update_preferences, vault, AgentMeta, AppPaths, Config,
     NotificationsConfig, ProviderConfig, ProviderInput, ReasoningEffort, StorageError,
 };
@@ -164,6 +166,105 @@ pub fn stage_attachment_file(path: String) -> Result<StagedAttachment, String> {
 pub fn stage_pasted_image(data_url: String) -> Result<StagedAttachment, String> {
     let paths = AppPaths::resolve();
     attachments::stage_data_url(&paths.data_dir, &data_url).map_err(msg)
+}
+
+#[derive(Serialize)]
+pub struct PickAttachmentsResult {
+    staged: Vec<StagedAttachment>,
+    errors: Vec<String>,
+    cancelled: bool,
+}
+
+fn dialog_filter(filter: &str) -> (&'static str, Vec<&'static str>) {
+    match filter {
+        "image" => ("图片", attachments::IMAGE_EXTENSIONS.to_vec()),
+        "pdf" => ("PDF 文档", vec!["pdf"]),
+        "text" => ("文本与代码", attachments::TEXT_EXTENSIONS.to_vec()),
+        _ => {
+            let mut all = Vec::new();
+            all.extend_from_slice(attachments::IMAGE_EXTENSIONS);
+            all.push("pdf");
+            all.extend_from_slice(attachments::TEXT_EXTENSIONS);
+            ("支持的文件", all)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn pick_and_stage_attachments(
+    app: AppHandle,
+    filter: String,
+) -> Result<PickAttachmentsResult, String> {
+    let paths = AppPaths::resolve();
+    let data_dir = paths.data_dir.clone();
+    let cfg = load_config(&data_dir).map_err(msg)?;
+    let initial_dir = cfg
+        .ui
+        .last_upload_dir
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir());
+    let (label, extensions) = dialog_filter(&filter);
+    let mut builder = app.dialog().file().add_filter(label, &extensions);
+    if let Some(dir) = initial_dir {
+        builder = builder.set_directory(dir);
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        builder = builder.set_parent(&window);
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    builder.pick_files(move |choice| {
+        let _ = tx.send(choice);
+    });
+    let selected = rx
+        .await
+        .map_err(|_| "文件选择窗口意外关闭了，请再试一次。".to_string())?;
+    let Some(files) = selected else {
+        return Ok(PickAttachmentsResult {
+            staged: Vec::new(),
+            errors: Vec::new(),
+            cancelled: true,
+        });
+    };
+    let chosen: Vec<PathBuf> = files
+        .into_iter()
+        .filter_map(|item| item.into_path().ok())
+        .collect();
+    if chosen.is_empty() {
+        return Ok(PickAttachmentsResult {
+            staged: Vec::new(),
+            errors: Vec::new(),
+            cancelled: true,
+        });
+    }
+    if let Some(dir) = chosen[0].parent().and_then(|p| p.to_str()) {
+        let _ = storage_update_last_upload_dir(&data_dir, dir);
+    }
+    let mut staged = Vec::new();
+    let mut errors = Vec::new();
+    for (idx, path) in chosen.iter().enumerate() {
+        if idx >= attachments::MAX_ATTACHMENTS {
+            errors.push(format!(
+                "一条消息最多带 {} 个附件，后面选中的先没加进来。",
+                attachments::MAX_ATTACHMENTS
+            ));
+            break;
+        }
+        match attachments::stage_file(&data_dir, path) {
+            Ok(item) => staged.push(item),
+            Err(err) => {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("这个文件");
+                errors.push(format!("{name}：{}", msg(err)));
+            }
+        }
+    }
+    Ok(PickAttachmentsResult {
+        staged,
+        errors,
+        cancelled: false,
+    })
 }
 
 #[tauri::command]

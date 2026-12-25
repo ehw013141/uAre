@@ -70,7 +70,7 @@ async function submit() {
     <div class="w-full max-w-[340px]">
       <div class="mb-6 flex flex-col items-center text-center">
         <div
-          class="mb-3 flex h-12 w-12 items-center justify-center rounded-[14px] bg-accent text-[20px] font-semibold text-white"
+          class="mb-3 flex h-12 w-12 items-center justify-center rounded-[var(--radius-lg)] bg-accent text-[20px] font-semibold text-white"
         >
           u
         </div>
@@ -81,14 +81,14 @@ async function submit() {
       </div>
 
       <form
-        class="rounded-[14px] border border-line bg-white p-4 shadow-[0_1px_2px_rgba(16,24,40,0.04)]"
+        class="rounded-[var(--radius-lg)] border border-line bg-white p-4 shadow-[0_1px_2px_rgba(16,24,40,0.04)]"
         @submit.prevent="submit"
       >
         <label class="mb-1.5 block text-[12px] font-medium text-muted" for="preset">服务商</label>
         <select
           id="preset"
           v-model="presetId"
-          class="mb-3 w-full rounded-[10px] border border-line bg-white px-3 py-2 text-[13px] text-ink outline-none focus:border-accent"
+          class="mb-3 w-full rounded-[var(--radius-sm)] border border-line bg-white px-3 py-2 text-[13px] text-ink outline-none focus:border-accent"
           :disabled="busy"
         >
           <option v-for="item in presets" :key="item.id" :value="item.id">{{ item.label }}</option>
@@ -112,7 +112,7 @@ async function submit() {
           autocomplete="off"
           spellcheck="false"
           placeholder="https://..."
-          class="mb-3 w-full rounded-[10px] border border-line bg-white px-3 py-2 text-[13px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
+          class="mb-3 w-full rounded-[var(--radius-sm)] border border-line bg-white px-3 py-2 text-[13px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
           :disabled="busy"
         />
 
@@ -124,7 +124,7 @@ async function submit() {
           autocomplete="off"
           spellcheck="false"
           placeholder="例如 deepseek-flash"
-          class="mb-3 w-full rounded-[10px] border border-line bg-white px-3 py-2 text-[13px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
+          class="mb-3 w-full rounded-[var(--radius-sm)] border border-line bg-white px-3 py-2 text-[13px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
           :disabled="busy"
         />
 
@@ -135,20 +135,20 @@ async function submit() {
           type="password"
           autocomplete="off"
           placeholder="粘贴你的访问密钥"
-          class="mb-4 w-full rounded-[10px] border border-line bg-white px-3 py-2 text-[13px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
+          class="mb-4 w-full rounded-[var(--radius-sm)] border border-line bg-white px-3 py-2 text-[13px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
           :disabled="busy"
         />
 
         <p
           v-if="error"
-          class="mb-3 rounded-[10px] bg-[#FEF2F2] px-3 py-2 text-[12px] leading-relaxed text-[#B91C1C]"
+          class="mb-3 rounded-[var(--radius-sm)] bg-[#FEF2F2] px-3 py-2 text-[12px] leading-relaxed text-[#B91C1C]"
         >
           {{ error }}
         </p>
 
         <button
           type="submit"
-          class="flex h-10 w-full items-center justify-center gap-2 rounded-[10px] bg-accent text-[14px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-60"
+          class="flex h-10 w-full items-center justify-center gap-2 rounded-[var(--radius-sm)] bg-accent text-[14px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-60"
           :disabled="busy"
         >
           <span

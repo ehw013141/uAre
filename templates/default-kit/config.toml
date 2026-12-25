@@ -17,3 +17,5 @@ toast_enabled = true
 
 [memory]
 auto_remember = true
+
+[ui]

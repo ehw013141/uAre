@@ -214,12 +214,12 @@ defineExpose({ closeOverlay });
         autocomplete="off"
         spellcheck="false"
         placeholder="搜索对话…"
-        class="min-w-0 flex-1 rounded-[9px] border border-line bg-canvas px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
+        class="min-w-0 flex-1 rounded-[var(--radius-sm)] border border-line bg-canvas px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
       />
       <div class="relative shrink-0">
         <button
           type="button"
-          class="flex h-7 w-7 items-center justify-center rounded-full bg-accent text-[15px] leading-none text-white transition-opacity hover:opacity-90"
+          class="flex h-7 w-7 items-center justify-center rounded-[var(--radius-sm)] bg-accent text-[15px] leading-none text-white transition-opacity hover:opacity-90"
           title="新建对话"
           aria-label="新建对话"
           @click.stop="openNewMenu"
@@ -229,18 +229,18 @@ defineExpose({ closeOverlay });
         <template v-if="newMenuOpen">
           <div class="fixed inset-0 z-30" @click="newMenuOpen = false"></div>
           <div
-            class="absolute right-0 top-9 z-40 w-[128px] rounded-[10px] border border-line bg-white p-1 shadow-[0_8px_24px_rgba(0,0,0,0.08)]"
+            class="absolute right-0 top-9 z-40 w-[128px] rounded-[var(--radius-lg)] border border-line bg-white p-1 shadow-[0_8px_24px_rgba(0,0,0,0.08)]"
           >
             <p class="px-2 py-1 text-[10px] text-muted">和谁开新聊？</p>
             <button
               v-for="agent in partnerOptions"
               :key="agent.id"
               type="button"
-              class="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-[12px] text-ink hover:bg-canvas"
+              class="flex w-full items-center gap-2 rounded-[var(--radius-xs)] px-2 py-1.5 text-left text-[12px] text-ink hover:bg-[var(--surface-hover)]"
               @click="chooseNewChat(agent)"
             >
               <span
-                class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold text-white"
+                class="flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-md)] text-[10px] font-semibold text-white"
                 :style="{ backgroundColor: avatarColor(agent.id) }"
               >
                 {{ agent.name.slice(0, 1) }}
@@ -259,8 +259,8 @@ defineExpose({ closeOverlay });
       <div
         v-for="conv in visibleConversations"
         :key="conv.id"
-        class="group cursor-pointer rounded-[10px] px-2 py-2 transition-colors"
-        :class="conv.id === activeId ? 'bg-canvas' : 'hover:bg-canvas/70'"
+        class="group cursor-pointer rounded-[var(--radius-sm)] px-2 py-2 transition-colors"
+        :class="conv.id === activeId ? 'bg-[var(--surface-selected)]' : 'hover:bg-[var(--surface-hover)]'"
         @click="emit('select', conv.id)"
         @contextmenu="openMenu($event, conv)"
       >
@@ -270,7 +270,7 @@ defineExpose({ closeOverlay });
             v-model="editingTitle"
             type="text"
             autocomplete="off"
-            class="w-full rounded-[7px] border border-accent bg-white px-2 py-1 text-[12px] text-ink outline-none"
+            class="w-full rounded-[var(--radius-sm)] border border-accent bg-white px-2 py-1 text-[12px] text-ink outline-none"
             @click.stop
             @keydown.enter.prevent="commitRename"
             @keydown.esc.prevent.stop="cancelRename"
@@ -282,14 +282,14 @@ defineExpose({ closeOverlay });
           <div class="mt-1.5 flex gap-1.5" @click.stop>
             <button
               type="button"
-              class="rounded-[7px] bg-[#B91C1C] px-2 py-1 text-[11px] text-white"
+              class="rounded-[var(--radius-sm)] bg-[#B91C1C] px-2 py-1 text-[11px] text-white"
               @click="confirmDelete(conv.id)"
             >
               确认删除
             </button>
             <button
               type="button"
-              class="rounded-[7px] border border-line px-2 py-1 text-[11px] text-muted"
+              class="rounded-[var(--radius-sm)] border border-line px-2 py-1 text-[11px] text-muted"
               @click="pendingDeleteId = null"
             >
               取消
@@ -300,7 +300,7 @@ defineExpose({ closeOverlay });
           <div class="flex items-start gap-2">
             <div class="relative mt-0.5 shrink-0">
               <span
-                class="flex h-7 w-7 items-center justify-center rounded-full text-[11px] font-semibold text-white"
+                class="flex h-7 w-7 items-center justify-center rounded-[var(--radius-md)] text-[11px] font-semibold text-white"
                 :style="{ backgroundColor: avatarColor(conv.agent_id) }"
               >
                 {{ (conv.agent_name || conv.agent_id).slice(0, 1) }}
@@ -352,7 +352,7 @@ defineExpose({ closeOverlay });
                 >
                 <span
                   v-if="conv.unread_count > 0 && conv.id !== activeId"
-                  class="flex h-[16px] min-w-[16px] shrink-0 items-center justify-center rounded-full bg-[#EF4444] px-1 text-[10px] font-light leading-none text-white"
+                  class="flex h-[16px] min-w-[16px] shrink-0 items-center justify-center rounded-[var(--radius-xs)] bg-[#EF4444] px-1 text-[10px] font-light leading-none text-white"
                   >{{ badgeText(conv.unread_count) }}</span
                 >
               </div>
@@ -377,19 +377,19 @@ defineExpose({ closeOverlay });
     ></div>
     <div
       v-if="menu.open && menu.conv"
-      class="fixed z-50 w-[136px] rounded-[10px] border border-line bg-white p-1 shadow-[0_8px_24px_rgba(0,0,0,0.08)]"
+      class="fixed z-50 w-[136px] rounded-[var(--radius-lg)] border border-line bg-white p-1 shadow-[0_8px_24px_rgba(0,0,0,0.08)]"
       :style="{ left: `${menu.x}px`, top: `${menu.y}px` }"
     >
       <button
         type="button"
-        class="w-full rounded-[7px] px-2.5 py-1.5 text-left text-[12px] text-ink hover:bg-canvas"
+        class="w-full rounded-[var(--radius-xs)] px-2.5 py-1.5 text-left text-[12px] text-ink hover:bg-canvas"
         @click="menuTogglePin"
       >
         {{ menu.conv.pinned ? "取消置顶" : "置顶" }}
       </button>
       <button
         type="button"
-        class="w-full rounded-[7px] px-2.5 py-1.5 text-left text-[12px] text-ink hover:bg-canvas"
+        class="w-full rounded-[var(--radius-xs)] px-2.5 py-1.5 text-left text-[12px] text-ink hover:bg-canvas"
         @click="menuRename"
       >
         重命名
@@ -397,7 +397,7 @@ defineExpose({ closeOverlay });
       <div class="my-1 border-t border-line"></div>
       <button
         type="button"
-        class="w-full rounded-[7px] px-2.5 py-1.5 text-left text-[12px] text-[#B91C1C] hover:bg-canvas"
+        class="w-full rounded-[var(--radius-xs)] px-2.5 py-1.5 text-left text-[12px] text-[#B91C1C] hover:bg-canvas"
         @click="menuDelete"
       >
         删除对话

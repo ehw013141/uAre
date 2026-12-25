@@ -9,6 +9,17 @@
   --font-sans: "Segoe UI", "Microsoft YaHei UI", sans-serif;
 }
 
+:root {
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --surface-hover: #f3f4f6;
+  --surface-selected: #eceef2;
+  --surface-soft: #f7f8fa;
+  --scrollbar-thumb: #d1d5db;
+}
+
 html,
 body,
 #app {
@@ -89,7 +100,7 @@ button:disabled {
 }
 
 .md-body code {
-  border-radius: 5px;
+  border-radius: var(--radius-xs);
   background: #f1f3f5;
   padding: 0.1em 0.35em;
   font-family: Consolas, "Cascadia Mono", monospace;
@@ -99,7 +110,7 @@ button:disabled {
 .md-body pre {
   margin: 0.6em 0;
   overflow-x: auto;
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   background: #f1f3f5;
   padding: 0.7em 0.85em;
 }
@@ -119,7 +130,7 @@ button:disabled {
   top: 6px;
   right: 6px;
   border: 1px solid #e5e7eb;
-  border-radius: 6px;
+  border-radius: var(--radius-xs);
   background: #ffffff;
   padding: 1px 7px;
   font-size: 10px;
@@ -205,4 +216,65 @@ button:disabled {
     opacity: 1;
     transform: translateY(-3px);
   }
+}
+
+.composer-textarea::-webkit-scrollbar {
+  width: 4px;
+}
+
+.composer-textarea::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.composer-textarea::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.composer-textarea::-webkit-scrollbar-thumb {
+  border-radius: var(--radius-xs);
+  background: var(--scrollbar-thumb);
+}
+
+.composer-mirror {
+  position: absolute;
+  visibility: hidden;
+  pointer-events: none;
+  top: 0;
+  left: 0;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 22px;
+}
+
+body.resizing-composer {
+  user-select: none;
+  cursor: ns-resize;
+}
+
+body.resizing-composer * {
+  user-select: none !important;
+}
+
+.scroll-thin {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+.scroll-thin::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+.scroll-thin::-webkit-scrollbar-thumb {
+  border-radius: var(--radius-xs);
+  background: var(--scrollbar-thumb);
+}
+
+.scroll-thin::-webkit-scrollbar-track {
+  background: transparent;
 }
