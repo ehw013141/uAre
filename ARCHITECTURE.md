@@ -63,7 +63,7 @@ crates/uare-storage      纯 Rust 能力层
 crates/uare-engine       纯 Rust 对话能力层（零 UI 依赖）
   prompt.rs              系统提示词组装、权限模式段、模型元信息与一次性新手引导退场
   sanitizer.rs           双路隐藏思维链流式清洗状态机
-  client.rs              OpenAI 兼容流式 SSE、tools/tool_calls 多步循环（8 步上限）、不支持时降级、多模态装配、思考深度降级与中文报错
+  client.rs              OpenAI 兼容流式 SSE、tools/tool_calls 多步循环（步数上限取自 `[engine]`）、110K 启发式上下文滑窗与 400 超长砍半重试、3 轮确定性熔断、不支持时降级、多模态装配、思考深度降级与中文报错
   tools.rs               受控文件工具（list_dir/read_file/search_text/write_file/delete_file）、路径内存写锁、SHA-256 防覆写、紧凑 Diff 与回收站删除抽象
   memory_extractor.rs    零成本门控与后台记忆抽取器
 templates/default-kit    编译内嵌的官方底模（无隐私、无私人路径）
@@ -93,6 +93,7 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - `[provider]`：`preset`、`base_url`、`model`、`reasoning_effort`（`none | low | medium | high`，默认 `low`）
 - `[notifications]`：`sound_enabled`、`flash_enabled`、`toast_enabled`（默认均为 `true`）
 - `[memory]`：`auto_remember`（默认 `true`，缺省兼容旧配置）
+- `[engine]`：`max_tool_steps`（默认 `60`，最小 `1`）、`max_context_tokens`（默认 `110000`，最小 `4096`）、`circuit_breaker_limit`（默认 `3`，最小 `1`）；旧配置缺段或自定义值过小时自动钳制，界面不暴露这三项参数
 
 反序列化启用 `deny_unknown_fields`；出现 `api_key` 等未知字段即视为配置损坏，拒绝加载。
 
@@ -111,6 +112,7 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - **Phase 1B-2B（v0.1 收官）**：多模态附件本地存储与预处理、`message_attachments` / `memory_revisions` 表、结构化 `MEMORY.md` 成长记忆与双层撤销、后台记忆抽取与 `uare://memory_updated`、提示词模型元信息、提示音增益调整。
 - **Phase 1B 其余**：Windows Toast 弹窗真实触发。
 - **Phase 2A**：伙伴专属工作区与 `policy.toml` 双层权限闸门、5 项受控文件工具（写锁 + 乐观哈希防覆写 + 回收站删除）、OpenAI 兼容 `tools`/`tool_calls` 多步循环（8 步上限与 400 降级）、协程挂起审批（5 分钟超时/取消联动/后台提醒）、内联审批卡与折叠执行条。
+- **Phase 2B-1（TASK-UARE-007）**：`[engine]` 配置段与钳制（60 步 / 110000 Token / 3 轮熔断，界面零参数）；启发式 Token 估算滑窗与 400 超长砍半静默重试；连续失败、原地打转、同文件拉锯三条确定性熔断；`conversations` 幂等追加 `parent_conversation_id`、`forked_from_message_id` 并支持从任意历史气泡事务级分叉（克隆消息、工具调用与附件文件，溯源标题实时 JOIN，零 `memory_revisions` 副作用）。
 - **v0.2+**：记忆、技能、卡片等扩展，均须先过本宪法红线审查。
 
 ## 9. 变更纪律
@@ -123,4 +125,5 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 
 - Phase 1B-2A（TASK-UARE-003）：按批准范围接入托盘常驻、任务栏闪烁与单一全局热键 `Alt+Space`（主窗显示/隐藏切换），不构成多窗口工作台；数据库 `conversations` 增加 `unread_count`（幂等迁移默认 0）；关闭按钮改为隐藏到托盘。
 - Phase 1B-2B（TASK-UARE-004）：新增 `message_attachments` 与 `memory_revisions` 表（增量建表兼容旧库）；附件文件落盘 `data/attachments/{conversation_id}/`，Base64 不落库；历史图片仅最近 3 条用户消息发送真实 `image_url`；不引入 PNG 卡片、二维码、本机文件工具、`SKILL.md` 加载器或 MCP。
+- Phase 2B-1（TASK-UARE-007）：`conversations` 增量追加可空列 `parent_conversation_id` 与 `forked_from_message_id`；`parent_title` 由 `LEFT JOIN` 实时查出，原会话删除后自然为 `None`；分叉事务内克隆 `id <= message_id` 的消息、`message_tool_calls` 与附件并物理拷贝至分支专属附件目录，失败即清理目录并回滚；分叉不复制 `memory_revisions`，也不触发记忆提取；本轮不引入 `run_shell`、`fetch_url`、`SKILL.md` 加载器、PNG 卡片或 MCP。
 - Phase 2A（TASK-UARE-006）：新增 `message_tool_calls` 与 `file_audit_logs` 表（增量建表兼容 v0.1.0）；伙伴 `policy.toml` 默认 `scope = "workspace"`，`global` 下按 `[global_policy]` 决定自动或审批，任何 scope 均硬拒修改/删除 `{data_dir}` 核心数据；流式事件扩展 `tool_started` / `approval_required` / `tool_finished`；审批仅存内存、按会话取消与超时自动拒绝，`allow_session_write` 仅本轮 `write_file` 有效；不引入 `run_shell`、`fetch_url`、`SKILL.md` 加载器、PNG 卡片或 MCP。

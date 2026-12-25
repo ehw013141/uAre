@@ -24,6 +24,8 @@ pub struct Config {
     pub memory: MemoryConfig,
     #[serde(default)]
     pub ui: UiConfig,
+    #[serde(default)]
+    pub engine: EngineConfig,
 }
 
 fn default_schema_version() -> u32 {
@@ -39,6 +41,7 @@ impl Default for Config {
             notifications: NotificationsConfig::default(),
             memory: MemoryConfig::default(),
             ui: UiConfig::default(),
+            engine: EngineConfig::default(),
         }
     }
 }
@@ -191,6 +194,53 @@ pub struct UiConfig {
     pub last_upload_dir: Option<String>,
 }
 
+pub const MIN_MAX_TOOL_STEPS: usize = 1;
+pub const MIN_MAX_CONTEXT_TOKENS: usize = 4096;
+pub const MIN_CIRCUIT_BREAKER_LIMIT: usize = 1;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EngineConfig {
+    #[serde(default = "default_max_tool_steps")]
+    pub max_tool_steps: usize,
+    #[serde(default = "default_max_context_tokens")]
+    pub max_context_tokens: usize,
+    #[serde(default = "default_circuit_breaker_limit")]
+    pub circuit_breaker_limit: usize,
+}
+
+fn default_max_tool_steps() -> usize {
+    60
+}
+
+fn default_max_context_tokens() -> usize {
+    110_000
+}
+
+fn default_circuit_breaker_limit() -> usize {
+    3
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            max_tool_steps: default_max_tool_steps(),
+            max_context_tokens: default_max_context_tokens(),
+            circuit_breaker_limit: default_circuit_breaker_limit(),
+        }
+    }
+}
+
+impl EngineConfig {
+    pub fn clamped(self) -> Self {
+        Self {
+            max_tool_steps: self.max_tool_steps.max(MIN_MAX_TOOL_STEPS),
+            max_context_tokens: self.max_context_tokens.max(MIN_MAX_CONTEXT_TOKENS),
+            circuit_breaker_limit: self.circuit_breaker_limit.max(MIN_CIRCUIT_BREAKER_LIMIT),
+        }
+    }
+}
+
 pub fn config_path(data_dir: &Path) -> PathBuf {
     data_dir.join("config.toml")
 }
@@ -203,7 +253,9 @@ pub fn load_config(data_dir: &Path) -> Result<Config, StorageError> {
         return Ok(cfg);
     }
     let text = fs::read_to_string(&path)?;
-    Ok(toml::from_str(&text)?)
+    let mut cfg: Config = toml::from_str(&text)?;
+    cfg.engine = cfg.engine.clamped();
+    Ok(cfg)
 }
 
 pub fn save_config(data_dir: &Path, cfg: &Config) -> Result<(), StorageError> {
@@ -371,6 +423,85 @@ auto_remember = true
         assert_eq!(reloaded.ui.last_upload_dir.as_deref(), Some("D:\\pics"));
         assert_eq!(reloaded, updated);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_section_defaults_when_missing_in_legacy_config() {
+        let legacy = r#"
+schema_version = 1
+
+[active]
+agent_id = "default"
+onboarding_completed = true
+
+[provider]
+preset = "deepseek"
+base_url = "https://api.deepseek.com"
+model = "deepseek-flash"
+reasoning_effort = "low"
+"#;
+        let parsed: Config = toml::from_str(legacy).unwrap();
+        assert_eq!(parsed.engine, EngineConfig::default());
+        assert_eq!(parsed.engine.max_tool_steps, 60);
+        assert_eq!(parsed.engine.max_context_tokens, 110_000);
+        assert_eq!(parsed.engine.circuit_breaker_limit, 3);
+
+        let dir = temp_dir("engine-legacy");
+        fs::write(config_path(&dir), legacy).unwrap();
+        let loaded = load_config(&dir).unwrap();
+        assert_eq!(loaded.engine, EngineConfig::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_section_loads_custom_values() {
+        let custom = r#"
+schema_version = 1
+
+[engine]
+max_tool_steps = 12
+max_context_tokens = 64000
+circuit_breaker_limit = 5
+"#;
+        let parsed: Config = toml::from_str(custom).unwrap();
+        assert_eq!(parsed.engine.max_tool_steps, 12);
+        assert_eq!(parsed.engine.max_context_tokens, 64_000);
+        assert_eq!(parsed.engine.circuit_breaker_limit, 5);
+
+        let dir = temp_dir("engine-custom");
+        fs::write(config_path(&dir), custom).unwrap();
+        let loaded = load_config(&dir).unwrap();
+        assert_eq!(loaded.engine.max_tool_steps, 12);
+        assert_eq!(loaded.engine.max_context_tokens, 64_000);
+        assert_eq!(loaded.engine.circuit_breaker_limit, 5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_section_clamps_zero_and_tiny_values() {
+        let broken = r#"
+schema_version = 1
+
+[engine]
+max_tool_steps = 0
+max_context_tokens = 100
+circuit_breaker_limit = 0
+"#;
+        let parsed: Config = toml::from_str(broken).unwrap();
+        assert_eq!(parsed.engine.max_tool_steps, 0);
+        let clamped = parsed.engine.clamped();
+        assert_eq!(clamped.max_tool_steps, MIN_MAX_TOOL_STEPS);
+        assert_eq!(clamped.max_context_tokens, MIN_MAX_CONTEXT_TOKENS);
+        assert_eq!(clamped.circuit_breaker_limit, MIN_CIRCUIT_BREAKER_LIMIT);
+        assert_eq!(clamped.max_tool_steps, 1);
+        assert_eq!(clamped.max_context_tokens, 4096);
+        assert_eq!(clamped.circuit_breaker_limit, 1);
+
+        let dir = temp_dir("engine-clamp");
+        fs::write(config_path(&dir), broken).unwrap();
+        let loaded = load_config(&dir).unwrap();
+        assert_eq!(loaded.engine, clamped);
         let _ = fs::remove_dir_all(&dir);
     }
 }

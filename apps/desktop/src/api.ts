@@ -56,6 +56,9 @@ export interface Conversation {
   created_at: number;
   updated_at: number;
   unread_count: number;
+  parent_conversation_id?: string | null;
+  forked_from_message_id?: number | null;
+  parent_title?: string | null;
 }
 
 export interface AttachmentRecord {
@@ -270,6 +273,8 @@ export const api = {
     invoke<Conversation>("rename_conversation", { conversationId, title }),
   setConversationPinned: (conversationId: string, pinned: boolean) =>
     invoke<Conversation>("set_conversation_pinned", { conversationId, pinned }),
+  forkConversation: (conversationId: string, messageId: number) =>
+    invoke<Conversation>("fork_conversation", { conversationId, messageId }),
   deleteConversation: (conversationId: string) =>
     invoke<boolean>("delete_conversation", { conversationId }),
   searchConversations: (query: string) =>

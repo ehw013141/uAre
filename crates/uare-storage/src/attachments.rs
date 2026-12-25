@@ -127,6 +127,43 @@ pub fn resolve_controlled_path(data_dir: &Path, rel_path: &str) -> Result<PathBu
     Ok(path)
 }
 
+pub fn copy_attachment_file(
+    data_dir: &Path,
+    source_rel_path: &str,
+    conversation_id: &str,
+    attachment_id: &str,
+) -> Result<String, StorageError> {
+    if !is_safe_id(conversation_id) || !is_safe_id(attachment_id) {
+        return Err(StorageError::InvalidConfig(
+            "这个附件路径不合法，已经拦下来了。".to_string(),
+        ));
+    }
+    let src = resolve_controlled_path(data_dir, source_rel_path)?;
+    let ext = src
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "bin".to_string());
+    let target_dir = attachments_root(data_dir).join(conversation_id);
+    fs::create_dir_all(&target_dir)?;
+    let file_name = format!("{attachment_id}.{ext}");
+    fs::copy(&src, target_dir.join(&file_name))?;
+    Ok(format!(
+        "data/{ATTACHMENTS_DIR}/{conversation_id}/{file_name}"
+    ))
+}
+
+pub fn remove_conversation_attachments(data_dir: &Path, conversation_id: &str) {
+    if !is_safe_id(conversation_id) {
+        return;
+    }
+    let dir = attachments_root(data_dir).join(conversation_id);
+    if dir.is_dir() {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
 pub fn cleanup_staging(data_dir: &Path) {
     let dir = staging_root(data_dir);
     if let Ok(entries) = fs::read_dir(&dir) {

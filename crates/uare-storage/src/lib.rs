@@ -19,8 +19,8 @@ pub use agents::AgentMeta;
 pub use bootstrap::{bootstrap, BootstrapReport};
 pub use config::{
     load_config, save_config, update_auto_remember, update_last_upload_dir, update_preferences,
-    ActiveConfig, Config, MemoryConfig, NotificationsConfig, ProviderConfig, ReasoningEffort,
-    UiConfig,
+    ActiveConfig, Config, EngineConfig, MemoryConfig, NotificationsConfig, ProviderConfig,
+    ReasoningEffort, UiConfig,
 };
 pub use paths::AppPaths;
 

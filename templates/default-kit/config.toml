@@ -19,3 +19,8 @@ toast_enabled = true
 auto_remember = true
 
 [ui]
+
+[engine]
+max_tool_steps = 60
+max_context_tokens = 110000
+circuit_breaker_limit = 3

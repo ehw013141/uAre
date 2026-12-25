@@ -14,7 +14,6 @@ use uare_storage::workspace::{
 
 use crate::client::ToolExecutionResult;
 
-pub const MAX_TOOL_STEPS: usize = 8;
 pub const MAX_LIST_DEPTH: usize = 2;
 pub const MAX_LIST_ENTRIES: usize = 200;
 pub const MAX_READ_CHARS: usize = 16_000;

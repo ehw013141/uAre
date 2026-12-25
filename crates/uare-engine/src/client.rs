@@ -9,12 +9,15 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
-use uare_storage::ReasoningEffort;
+use uare_storage::{EngineConfig, ReasoningEffort};
 
+use crate::breaker::CircuitBreaker;
+use crate::budget::{history_len_in_window, window_messages};
 use crate::sanitizer::{StreamPiece, StreamSanitizer};
-use crate::tools::{tool_definitions, MAX_TOOL_STEPS};
+use crate::tools::tool_definitions;
 
 const TOOL_RESULT_MAX_CHARS: usize = 12_000;
+const WRAP_UP_PROMPT: &str = "本轮工具调用已停止，不要再调用任何工具。请立刻用自然语言向用户汇报：1. 你已经尝试过的动作；2. 当前卡住的真实原因或报错；3. 下一步请用户拍板的选项。";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolCallRequest {
@@ -136,6 +139,7 @@ pub struct ChatRequest {
     pub reasoning_effort: ReasoningEffort,
     pub cancel: CancellationToken,
     pub tools: Option<ToolBridge>,
+    pub engine: EngineConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,8 +274,14 @@ fn vision_rejection(body_text: &str) -> bool {
     lower.contains("unknown variant") && lower.contains("image")
 }
 
-fn build_body(req: &ChatRequest, effort: Option<&str>, tools: bool, extra: &[Value]) -> Value {
-    let mut messages = build_messages(&req.messages);
+fn build_body(
+    req: &ChatRequest,
+    messages: &[ChatMessage],
+    effort: Option<&str>,
+    tools: bool,
+    extra: &[Value],
+) -> Value {
+    let mut messages = build_messages(messages);
     messages.extend(extra.iter().cloned());
     let mut body = json!({
         "model": req.model,
@@ -285,6 +295,19 @@ fn build_body(req: &ChatRequest, effort: Option<&str>, tools: bool, extra: &[Val
         body["tools"] = json!(tool_definitions());
     }
     body
+}
+
+fn context_length_rejection(body_text: &str) -> bool {
+    let lower = body_text.to_ascii_lowercase();
+    [
+        "context_length",
+        "maximum context",
+        "too many tokens",
+        "token limit",
+        "context window",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 fn tools_rejection(body_text: &str) -> bool {
@@ -522,6 +545,9 @@ where
     let mut effort_active = effort;
     let mut tools_active = req.tools.is_some();
     let mut extra: Vec<Value> = Vec::new();
+    let max_steps = req.engine.max_tool_steps.max(1);
+    let mut breaker = CircuitBreaker::new(req.engine.circuit_breaker_limit);
+    let mut history_cap: Option<usize> = None;
     let mut steps = 0usize;
     let mut full_content = String::new();
     let mut saw_thinking = false;
@@ -533,13 +559,21 @@ where
     };
 
     loop {
-        let body = build_body(&req, effort_active, tools_active, &extra);
-        let has_image_url = body_has_image_url(&body);
+        let windowed = window_messages(
+            &req.messages,
+            &extra,
+            req.engine.max_context_tokens,
+            history_cap,
+        );
+        let history_kept = history_len_in_window(&windowed);
+        let body = build_body(&req, &windowed, effort_active, tools_active, &extra);
+        let mut has_image_url = body_has_image_url(&body);
         let mut response = match send_once(&client, &url, &req.api_key, &body, &req.cancel).await? {
             Some(response) => response,
             None => return Ok(cancelled_outcome(full_content, saw_thinking)),
         };
         let mut retried_without_effort = false;
+        let mut retried_half_history = false;
 
         loop {
             let status = response.status();
@@ -554,7 +588,29 @@ where
                 }
                 if tools_active && tools_rejection(&body_text) {
                     tools_active = false;
-                    let retry_body = build_body(&req, effort_active, false, &extra);
+                    let retry_body = build_body(&req, &windowed, effort_active, false, &extra);
+                    response =
+                        match send_once(&client, &url, &req.api_key, &retry_body, &req.cancel)
+                            .await?
+                        {
+                            Some(response) => response,
+                            None => return Ok(cancelled_outcome(full_content, saw_thinking)),
+                        };
+                    continue;
+                }
+                if !retried_half_history && history_kept > 0 && context_length_rejection(&body_text)
+                {
+                    retried_half_history = true;
+                    history_cap = Some(history_kept / 2);
+                    let retry_window = window_messages(
+                        &req.messages,
+                        &extra,
+                        req.engine.max_context_tokens,
+                        history_cap,
+                    );
+                    let retry_body =
+                        build_body(&req, &retry_window, effort_active, tools_active, &extra);
+                    has_image_url = body_has_image_url(&retry_body);
                     response =
                         match send_once(&client, &url, &req.api_key, &retry_body, &req.cancel)
                             .await?
@@ -567,7 +623,7 @@ where
                 if !retried_without_effort && effort_active.is_some() {
                     retried_without_effort = true;
                     effort_active = None;
-                    let retry_body = build_body(&req, None, tools_active, &extra);
+                    let retry_body = build_body(&req, &windowed, None, tools_active, &extra);
                     response =
                         match send_once(&client, &url, &req.api_key, &retry_body, &req.cancel)
                             .await?
@@ -703,7 +759,7 @@ where
             "tool_calls": tool_calls_json
         }));
 
-        if steps >= MAX_TOOL_STEPS {
+        if steps >= max_steps || breaker.tripped() {
             for call in &calls {
                 extra.push(json!({
                     "role": "tool",
@@ -711,12 +767,21 @@ where
                     "content": "已达到本轮工具调用上限，请直接根据已有结果向用户总结，不要再调用工具。"
                 }));
             }
+            extra.push(json!({"role": "user", "content": WRAP_UP_PROMPT}));
             tools_active = false;
             continue;
         }
         steps += 1;
 
         for call in &calls {
+            if breaker.tripped() {
+                extra.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": "熔断已触发，该调用未执行。"
+                }));
+                continue;
+            }
             let future = bridge.0.execute(call.clone());
             let result = tokio::select! {
                 _ = req.cancel.cancelled() => {
@@ -729,6 +794,11 @@ where
                 "tool_call_id": call.id,
                 "content": truncate_tool_content(&result.content)
             }));
+            breaker.record_step(&call.name, &call.arguments, &result);
+        }
+        if breaker.tripped() {
+            extra.push(json!({"role": "user", "content": WRAP_UP_PROMPT}));
+            tools_active = false;
         }
         if req.cancel.is_cancelled() {
             return Ok(cancelled_outcome(full_content, saw_thinking));
@@ -847,6 +917,7 @@ mod tests {
             reasoning_effort: effort,
             cancel: CancellationToken::new(),
             tools: None,
+            engine: EngineConfig::default(),
         }
     }
 
@@ -1021,7 +1092,7 @@ mod tests {
             image_message("b.png", "第三张"),
             image_message("c.png", "第四张"),
         ];
-        let body = build_body(&req, None, false, &[]);
+        let body = build_body(&req, &req.messages, None, false, &[]);
         let messages = body["messages"].as_array().unwrap();
         assert!(messages[0]["content"]
             .as_str()
@@ -1045,7 +1116,7 @@ mod tests {
             extracted_text: Some("正文内容".to_string()),
             image_base64: None,
         }];
-        let body = build_body(&req, None, false, &[]);
+        let body = build_body(&req, &req.messages, None, false, &[]);
         let content = body["messages"][0]["content"].as_str().unwrap();
         assert!(content.contains("你好"));
         assert!(content.contains("[附件：notes.md]\n正文内容"));
@@ -1183,10 +1254,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stops_after_eight_tool_steps_and_asks_for_summary() {
-        let (url, seen) = spawn_mock(|_, body| {
+    async fn stops_at_configured_max_tool_steps_and_asks_for_summary() {
+        let (url, seen) = spawn_mock(|idx, body| {
             if body.contains("\"tools\"") {
-                tool_call_sse("call_loop", "list_dir", &["{}"])
+                tool_call_sse("call_loop", "list_dir", &[&format!("{{\"depth\":{idx}}}")])
             } else {
                 sse_ok(&[
                     "data: {\"choices\":[{\"delta\":{\"content\":\"达到上限，已整理结果\"}}]}\n\n",
@@ -1196,15 +1267,16 @@ mod tests {
         })
         .await;
         let (executor, calls) = RecordingExecutor::new();
-        let outcome = stream_chat(request_with_tools(&url, executor), &mut |_| {})
-            .await
-            .unwrap();
+        let mut req = request_with_tools(&url, executor);
+        req.engine.max_tool_steps = 8;
+        let outcome = stream_chat(req, &mut |_| {}).await.unwrap();
         assert_eq!(outcome.content, "达到上限，已整理结果");
         assert_eq!(calls.lock().unwrap().len(), 8);
         let bodies = seen.lock().unwrap().clone();
         assert_eq!(bodies.len(), 10);
         assert!(bodies[8].contains("\"tools\""));
         assert!(bodies[9].contains("已达到本轮工具调用上限"));
+        assert!(bodies[9].contains("下一步请用户拍板的选项"));
         assert!(!bodies[9].contains("\"tools\""));
     }
 
@@ -1234,5 +1306,303 @@ mod tests {
         assert_eq!(bodies.len(), 2);
         assert!(bodies[0].contains("\"tools\""));
         assert!(!bodies[1].contains("\"tools\""));
+    }
+    struct ScriptExecutor {
+        calls: Arc<Mutex<Vec<ToolCallRequest>>>,
+        handler: Box<dyn Fn(&ToolCallRequest) -> ToolExecutionResult + Send + Sync>,
+    }
+
+    impl ScriptExecutor {
+        fn new<F>(handler: F) -> (Arc<Self>, Arc<Mutex<Vec<ToolCallRequest>>>)
+        where
+            F: Fn(&ToolCallRequest) -> ToolExecutionResult + Send + Sync + 'static,
+        {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            (
+                Arc::new(Self {
+                    calls: calls.clone(),
+                    handler: Box::new(handler),
+                }),
+                calls,
+            )
+        }
+    }
+
+    impl ToolExecutor for ScriptExecutor {
+        fn execute<'a>(
+            &'a self,
+            call: ToolCallRequest,
+        ) -> Pin<Box<dyn Future<Output = ToolExecutionResult> + Send + 'a>> {
+            self.calls.lock().unwrap().push(call.clone());
+            Box::pin(async move { (self.handler)(&call) })
+        }
+    }
+
+    fn tool_exec(name: &str, path: &str, status: &str) -> ToolExecutionResult {
+        ToolExecutionResult {
+            tool_name: name.to_string(),
+            target_path: path.to_string(),
+            status: status.to_string(),
+            summary: format!("{status} {path}"),
+            detail_text: None,
+            content: format!("{status} {path}"),
+        }
+    }
+
+    fn msg(role: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+            attachments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn estimates_tokens_by_script_and_builds_attachment_cost() {
+        assert_eq!(crate::budget::estimate_text_tokens("abcd"), 1);
+        assert_eq!(crate::budget::estimate_text_tokens("abcde"), 2);
+        assert_eq!(crate::budget::estimate_text_tokens("你好世"), 2);
+        let plain = crate::budget::estimate_message_tokens(&msg("user", "abcd"));
+        assert_eq!(plain, 9);
+        let with_image = ChatMessage {
+            role: "user".to_string(),
+            content: "abcd".to_string(),
+            attachments: vec![MessageAttachment {
+                kind: "image".to_string(),
+                name: "a.png".to_string(),
+                mime_type: "image/png".to_string(),
+                extracted_text: None,
+                image_base64: Some("QUJD".to_string()),
+            }],
+        };
+        assert!(crate::budget::estimate_message_tokens(&with_image) > plain);
+    }
+
+    #[test]
+    fn window_keeps_system_and_latest_user_and_trims_old_history() {
+        let mut messages = vec![msg("system", "SYS-PROMPT")];
+        for idx in 0..6 {
+            let role = if idx % 2 == 0 { "user" } else { "assistant" };
+            messages.push(msg(role, &format!("HIST-{idx} {}", "x".repeat(400))));
+        }
+        messages.push(msg("user", "LATEST"));
+        let window = window_messages(&messages, &[], 500, None);
+        assert_eq!(window[0].role, "system");
+        assert_eq!(window[0].content, "SYS-PROMPT");
+        assert_eq!(window.last().unwrap().content, "LATEST");
+        assert_eq!(window[1].role, "user");
+        assert!(window.iter().all(|item| !item.content.contains("HIST-0")));
+        assert!(window.iter().all(|item| !item.content.contains("HIST-1")));
+        assert!(window.iter().any(|item| item.content.contains("HIST-4")));
+        let estimated: usize = window
+            .iter()
+            .map(crate::budget::estimate_message_tokens)
+            .sum();
+        assert!(estimated <= 500);
+
+        let mut with_latest = messages.clone();
+        with_latest.push(msg("assistant", "旧回答"));
+        with_latest.push(msg("user", "NEWEST"));
+        let trimmed = window_messages(&with_latest, &[], 200, None);
+        assert_eq!(trimmed[0].content, "SYS-PROMPT");
+        assert_eq!(trimmed[1].role, "user");
+        assert_eq!(trimmed.last().unwrap().content, "NEWEST");
+        assert!(trimmed.iter().all(|item| !item.content.contains("HIST-0")));
+        assert!(trimmed.len() < messages.len() + 2);
+    }
+
+    #[test]
+    fn window_counts_tool_loop_extra_against_budget() {
+        let mut messages = vec![msg("system", "SYS")];
+        for idx in 0..4 {
+            messages.push(msg("user", &format!("Q-{idx} {}", "y".repeat(200))));
+            messages.push(msg("assistant", &format!("A-{idx} {}", "z".repeat(200))));
+        }
+        messages.push(msg("user", "LAST"));
+        let extra = vec![json!({"role": "tool", "content": "t".repeat(4000)})];
+        let plain = window_messages(&messages, &[], 700, None);
+        let shorter = window_messages(&messages, &extra, 700, None);
+        assert!(shorter.len() < plain.len());
+        assert_eq!(shorter[0].role, "system");
+        assert_eq!(shorter.last().unwrap().content, "LAST");
+    }
+
+    #[tokio::test]
+    async fn halves_history_once_on_400_context_length_and_retries() {
+        let (url, seen) = spawn_mock(|_, body| {
+            if body.contains("HIST-0") {
+                plain(
+                    400,
+                    "{\"error\":{\"message\":\"This model's maximum context length is 4096 tokens\"}}",
+                )
+            } else {
+                sse_ok(&[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"砍半成功\"}}]}\n\n",
+                    "data: [DONE]\n\n",
+                ])
+            }
+        })
+        .await;
+        let mut req = request(&url, ReasoningEffort::None);
+        req.engine.max_context_tokens = 1000;
+        let mut messages = vec![msg("system", "SYS-PROMPT")];
+        for idx in 0..7 {
+            let role = if idx % 2 == 0 { "user" } else { "assistant" };
+            messages.push(msg(role, &format!("HIST-{idx} {}", "x".repeat(400))));
+        }
+        messages.push(msg("user", "LATEST"));
+        req.messages = messages;
+        let outcome = stream_chat(req, &mut |_| {}).await.unwrap();
+        assert_eq!(outcome.content, "砍半成功");
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].contains("HIST-0"));
+        assert!(!bodies[1].contains("HIST-0"));
+        assert!(bodies[1].contains("HIST-6"));
+        assert!(bodies[1].contains("LATEST"));
+        assert!(bodies[1].contains("SYS-PROMPT"));
+    }
+
+    #[tokio::test]
+    async fn breaker_stops_after_three_consecutive_tool_failures() {
+        let (url, seen) = spawn_mock(|idx, body| {
+            if body.contains("\"tools\"") {
+                tool_call_sse(
+                    &format!("call_{idx}"),
+                    "read_file",
+                    &[&format!("{{\"path\":\"f{idx}.md\"}}")],
+                )
+            } else {
+                sse_ok(&[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"已收口汇报\"}}]}\n\n",
+                    "data: [DONE]\n\n",
+                ])
+            }
+        })
+        .await;
+        let (executor, calls) =
+            ScriptExecutor::new(|call| tool_exec(&call.name, "D:\\notes\\f.md", "failed"));
+        let mut req = request(&url, ReasoningEffort::None);
+        req.tools = Some(ToolBridge(executor));
+        let outcome = stream_chat(req, &mut |_| {}).await.unwrap();
+        assert_eq!(outcome.content, "已收口汇报");
+        assert_eq!(calls.lock().unwrap().len(), 3);
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 4);
+        assert!(bodies[3].contains("下一步请用户拍板的选项"));
+        assert!(!bodies[3].contains("\"tools\""));
+    }
+
+    #[tokio::test]
+    async fn breaker_stops_after_three_identical_calls_ignoring_key_order() {
+        let (url, seen) = spawn_mock(|idx, body| {
+            if body.contains("\"tools\"") {
+                let args = match idx {
+                    0 => "{\"path\":\"a.md\",\"limit\":1}",
+                    1 => "{\"limit\":1,\"path\":\"a.md\"}",
+                    _ => "{\"path\":\"a.md\",\"limit\":1}",
+                };
+                tool_call_sse(&format!("call_{idx}"), "read_file", &[args])
+            } else {
+                sse_ok(&[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"原地打转已收口\"}}]}\n\n",
+                    "data: [DONE]\n\n",
+                ])
+            }
+        })
+        .await;
+        let (executor, calls) =
+            ScriptExecutor::new(|call| tool_exec(&call.name, "D:\\notes\\a.md", "ok"));
+        let mut req = request(&url, ReasoningEffort::None);
+        req.tools = Some(ToolBridge(executor));
+        let outcome = stream_chat(req, &mut |_| {}).await.unwrap();
+        assert_eq!(outcome.content, "原地打转已收口");
+        assert_eq!(calls.lock().unwrap().len(), 3);
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 4);
+        assert!(bodies[3].contains("下一步请用户拍板的选项"));
+        assert!(!bodies[3].contains("\"tools\""));
+    }
+
+    #[tokio::test]
+    async fn breaker_stops_repeated_write_to_same_file_after_a_failure() {
+        let (url, seen) = spawn_mock(|idx, body| {
+            if body.contains("\"tools\"") {
+                if idx == 0 {
+                    tool_call_sse(
+                        &format!("call_{idx}"),
+                        "read_file",
+                        &["{\"path\":\"C:\\\\work\\\\note.md\"}"],
+                    )
+                } else {
+                    let path = match idx {
+                        1 => "C:\\\\Work\\\\Note.md",
+                        2 => "\\\\\\\\?\\\\C:\\\\work\\\\note.md",
+                        _ => "c:/work/note.md",
+                    };
+                    tool_call_sse(
+                        &format!("call_{idx}"),
+                        "write_file",
+                        &[&format!("{{\"path\":\"{path}\",\"content\":\"v{idx}\"}}")],
+                    )
+                }
+            } else {
+                sse_ok(&[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"拉锯已收口\"}}]}\n\n",
+                    "data: [DONE]\n\n",
+                ])
+            }
+        })
+        .await;
+        let (executor, calls) = ScriptExecutor::new(|call| {
+            if call.name == "read_file" {
+                tool_exec(&call.name, "C:\\work\\note.md", "failed")
+            } else {
+                tool_exec(&call.name, "C:\\work\\note.md", "ok")
+            }
+        });
+        let mut req = request(&url, ReasoningEffort::None);
+        req.tools = Some(ToolBridge(executor));
+        let outcome = stream_chat(req, &mut |_| {}).await.unwrap();
+        assert_eq!(outcome.content, "拉锯已收口");
+        assert_eq!(calls.lock().unwrap().len(), 4);
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 5);
+        assert!(bodies[4].contains("下一步请用户拍板的选项"));
+        assert!(!bodies[4].contains("\"tools\""));
+    }
+
+    #[tokio::test]
+    async fn repeated_successful_writes_to_same_file_never_trip_breaker() {
+        let (url, seen) = spawn_mock(|idx, body| {
+            if body.contains("\"tools\"") && idx < 4 {
+                let path = if idx % 2 == 0 {
+                    "C:\\\\Work\\\\Note.md"
+                } else {
+                    "c:/work/note.md"
+                };
+                tool_call_sse(
+                    &format!("call_{idx}"),
+                    "write_file",
+                    &[&format!("{{\"path\":\"{path}\",\"content\":\"v{idx}\"}}")],
+                )
+            } else {
+                sse_ok(&[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"写完收工\"}}]}\n\n",
+                    "data: [DONE]\n\n",
+                ])
+            }
+        })
+        .await;
+        let (executor, calls) =
+            ScriptExecutor::new(|call| tool_exec(&call.name, "C:\\work\\note.md", "ok"));
+        let mut req = request(&url, ReasoningEffort::None);
+        req.tools = Some(ToolBridge(executor));
+        let outcome = stream_chat(req, &mut |_| {}).await.unwrap();
+        assert_eq!(outcome.content, "写完收工");
+        assert_eq!(calls.lock().unwrap().len(), 4);
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 5);
+        assert!(!bodies[4].contains("下一步请用户拍板的选项"));
     }
 }

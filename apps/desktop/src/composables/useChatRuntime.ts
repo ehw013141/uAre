@@ -518,6 +518,19 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
     return created;
   }
 
+  async function forkFromMessage(messageId: number) {
+    const convId = activeId.value;
+    if (!convId || typeof messageId !== "number") return;
+    try {
+      const created = await api.forkConversation(convId, messageId);
+      await refreshConversations();
+      await selectConversation(created.id);
+      options.onToast("已创建对话分支");
+    } catch (err) {
+      options.onToast(errorText(err));
+    }
+  }
+
   async function removeConversation(id: string) {
     try {
       await api.deleteConversation(id);
@@ -649,6 +662,7 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
     refreshConversations,
     selectConversation,
     createConversationAndSelect,
+    forkFromMessage,
     removeConversation,
     send,
     retry,

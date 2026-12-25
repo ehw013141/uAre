@@ -18,6 +18,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   toast: [text: string];
   undo: [revision: MemoryRevision];
+  fork: [messageId: number];
   "resolve-approval": [approvalId: string, decision: ApprovalDecision];
 }>();
 
@@ -110,6 +111,19 @@ function livePlaceholder(): string {
   return phaseText(props.phase ?? "thinking") || "正在思考…";
 }
 
+async function copyBubble(content: string) {
+  try {
+    await navigator.clipboard.writeText(content);
+    emit("toast", "已复制");
+  } catch {
+    emit("toast", "复制没成功，请手动选中复制");
+  }
+}
+
+function canFork(message: Bubble): boolean {
+  return !message.streaming && typeof message.messageId === "number";
+}
+
 defineExpose({ scrollToBottom });
 </script>
 
@@ -123,13 +137,20 @@ defineExpose({ scrollToBottom });
     <div
       v-for="message in messages"
       :key="message.key"
-      class="flex min-w-0 max-w-full flex-col gap-1"
+      class="bubble-row flex min-w-0 max-w-full flex-col gap-1"
       :class="message.role === 'user' ? 'items-end' : 'items-start'"
     >
       <div
         class="flex w-full min-w-0 max-w-full items-start gap-2.5"
         :class="message.role === 'user' ? 'justify-end' : 'justify-start'"
       >
+        <div
+          v-if="canFork(message) && message.role === 'user'"
+          class="bubble-actions"
+        >
+          <button type="button" class="bubble-action" @click="copyBubble(message.content)">复制</button>
+          <button type="button" class="bubble-action" @click="emit('fork', message.messageId as number)">从此分叉</button>
+        </div>
         <template v-if="message.role === 'assistant'">
           <span
             class="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-md)] text-[11px] font-semibold text-white"
@@ -179,6 +200,13 @@ defineExpose({ scrollToBottom });
             </span>
           </div>
           <span v-if="message.content">{{ message.content }}</span>
+        </div>
+        <div
+          v-if="canFork(message) && message.role === 'assistant'"
+          class="bubble-actions"
+        >
+          <button type="button" class="bubble-action" @click="copyBubble(message.content)">复制</button>
+          <button type="button" class="bubble-action" @click="emit('fork', message.messageId as number)">从此分叉</button>
         </div>
       </div>
       <div

@@ -94,6 +94,7 @@ pub fn run() {
             commands::rename_conversation,
             commands::set_conversation_pinned,
             commands::delete_conversation,
+            commands::fork_conversation,
             commands::search_conversations,
             commands::send_message,
             commands::retry_reply,

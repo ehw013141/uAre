@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,6 +24,12 @@ pub struct Conversation {
     pub created_at: i64,
     pub updated_at: i64,
     pub unread_count: i64,
+    #[serde(default)]
+    pub parent_conversation_id: Option<String>,
+    #[serde(default)]
+    pub forked_from_message_id: Option<i64>,
+    #[serde(default)]
+    pub parent_title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -239,6 +246,9 @@ fn map_conversation(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
         unread_count: row.get(8)?,
+        parent_conversation_id: row.get(9)?,
+        forked_from_message_id: row.get(10)?,
+        parent_title: row.get(11)?,
     })
 }
 
@@ -341,7 +351,9 @@ CREATE TABLE IF NOT EXISTS conversations (
     pinned INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
-    unread_count INTEGER NOT NULL DEFAULT 0
+    unread_count INTEGER NOT NULL DEFAULT 0,
+    parent_conversation_id TEXT,
+    forked_from_message_id INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -432,8 +444,32 @@ CREATE TABLE IF NOT EXISTS file_audit_logs (
 CREATE INDEX IF NOT EXISTS idx_file_audit_path ON file_audit_logs(file_path, created_at);
 "#;
 
-const CONVERSATION_COLUMNS: &str =
-    "id, agent_id, agent_name, title, last_message_preview, pinned, created_at, updated_at, unread_count";
+const CONVERSATION_SELECT: &str = "SELECT c.id, c.agent_id, c.agent_name, c.title, c.last_message_preview, c.pinned, c.created_at, c.updated_at, c.unread_count, c.parent_conversation_id, c.forked_from_message_id, p.title FROM conversations c LEFT JOIN conversations p ON p.id = c.parent_conversation_id";
+
+pub const FORK_TITLE_SUFFIX: &str = " · 分支";
+
+fn migrate_conversation_fork(conn: &Connection) -> Result<(), StorageError> {
+    for (name, ddl) in [
+        (
+            "parent_conversation_id",
+            "ALTER TABLE conversations ADD COLUMN parent_conversation_id TEXT",
+        ),
+        (
+            "forked_from_message_id",
+            "ALTER TABLE conversations ADD COLUMN forked_from_message_id INTEGER",
+        ),
+    ] {
+        let has_column: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('conversations') WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )?;
+        if has_column == 0 {
+            conn.execute(ddl, [])?;
+        }
+    }
+    Ok(())
+}
 
 fn migrate_unread_count(conn: &Connection) -> Result<(), StorageError> {
     let has_column: i64 = conn.query_row(
@@ -494,6 +530,7 @@ impl ChatDb {
         conn.execute_batch(SCHEMA)?;
         migrate_agent_name(&conn)?;
         migrate_unread_count(&conn)?;
+        migrate_conversation_fork(&conn)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(conn)),
             path,
@@ -529,6 +566,9 @@ impl ChatDb {
             created_at: now,
             updated_at: now,
             unread_count: 0,
+            parent_conversation_id: None,
+            forked_from_message_id: None,
+            parent_title: None,
         };
         tx.execute(
             "INSERT INTO conversations (id, agent_id, agent_name, title, last_message_preview, pinned, created_at, updated_at)
@@ -557,8 +597,8 @@ impl ChatDb {
     pub fn list_conversations(&self) -> Result<Vec<Conversation>, StorageError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(&format!(
-            "SELECT {CONVERSATION_COLUMNS} FROM conversations
-             ORDER BY pinned DESC, updated_at DESC, created_at DESC"
+            "{CONVERSATION_SELECT}
+             ORDER BY c.pinned DESC, c.updated_at DESC, c.created_at DESC"
         ))?;
         let rows = stmt.query_map([], map_conversation)?;
         let mut out = Vec::new();
@@ -572,7 +612,7 @@ impl ChatDb {
         let conn = self.conn()?;
         let conv = conn
             .query_row(
-                &format!("SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE id = ?1"),
+                &format!("{CONVERSATION_SELECT} WHERE c.id = ?1"),
                 params![id],
                 map_conversation,
             )
@@ -582,7 +622,7 @@ impl ChatDb {
 
     fn require_conversation(conn: &Connection, id: &str) -> Result<Conversation, StorageError> {
         conn.query_row(
-            &format!("SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE id = ?1"),
+            &format!("{CONVERSATION_SELECT} WHERE c.id = ?1"),
             params![id],
             map_conversation,
         )
@@ -644,6 +684,176 @@ impl ChatDb {
             }
         }
         Ok(removed > 0)
+    }
+
+    pub fn fork_conversation(
+        &self,
+        conversation_id: &str,
+        message_id: i64,
+    ) -> Result<Conversation, StorageError> {
+        let mut conn = self.conn()?;
+        let data_dir = self
+            .path
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .ok_or_else(|| StorageError::Database("找不到本地附件目录。".to_string()))?;
+        let now = now_ms();
+        let new_id = uuid::Uuid::new_v4().to_string();
+        let tx = conn.transaction()?;
+        let outcome = (|| -> Result<Conversation, StorageError> {
+            let source = Self::require_conversation(&tx, conversation_id)?;
+            let target: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT role, content FROM messages WHERE id = ?1 AND conversation_id = ?2",
+                    params![message_id, conversation_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let (_, target_content) = target.ok_or_else(|| {
+                StorageError::Database("找不到要分叉的消息，可能已经被删除了。".to_string())
+            })?;
+            let title = if source.title.ends_with(FORK_TITLE_SUFFIX) {
+                source.title.clone()
+            } else {
+                format!("{}{}", source.title, FORK_TITLE_SUFFIX)
+            };
+            let preview = sanitize_preview_text(&target_content);
+            tx.execute(
+                "INSERT INTO conversations (id, agent_id, agent_name, title, last_message_preview, pinned, created_at, updated_at, unread_count, parent_conversation_id, forked_from_message_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, 0, ?8, ?9)",
+                params![
+                    new_id,
+                    source.agent_id,
+                    source.agent_name,
+                    title,
+                    preview,
+                    now,
+                    now,
+                    conversation_id,
+                    message_id
+                ],
+            )?;
+            let source_messages: Vec<(i64, String, String, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, role, content, created_at FROM messages
+                     WHERE conversation_id = ?1 AND id <= ?2 ORDER BY id ASC",
+                )?;
+                let rows = stmt.query_map(params![conversation_id, message_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut id_map: HashMap<i64, i64> = HashMap::new();
+            for (old_id, role, content, created_at) in &source_messages {
+                tx.execute(
+                    "INSERT INTO messages (conversation_id, role, content, created_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![new_id, role, content, created_at],
+                )?;
+                id_map.insert(*old_id, tx.last_insert_rowid());
+            }
+            let source_calls: Vec<MessageToolCall> = {
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT {TOOL_CALL_COLUMNS} FROM message_tool_calls
+                     WHERE conversation_id = ?1 AND message_id IS NOT NULL AND message_id <= ?2
+                     ORDER BY created_at ASC, id ASC"
+                ))?;
+                let rows = stmt.query_map(params![conversation_id, message_id], map_tool_call)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for call in &source_calls {
+                let Some(old_message_id) = call.message_id else {
+                    continue;
+                };
+                let Some(new_message_id) = id_map.get(&old_message_id) else {
+                    continue;
+                };
+                tx.execute(
+                    "INSERT INTO message_tool_calls (id, conversation_id, message_id, tool_name, target_path, status, summary, detail_text, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        uuid::Uuid::new_v4().to_string(),
+                        new_id,
+                        new_message_id,
+                        call.tool_name,
+                        call.target_path,
+                        call.status,
+                        call.summary,
+                        call.detail_text,
+                        call.created_at
+                    ],
+                )?;
+            }
+            let source_attachments: Vec<Attachment> = {
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT {ATTACHMENT_COLUMNS} FROM message_attachments
+                     WHERE conversation_id = ?1 AND message_id <= ?2
+                     ORDER BY created_at ASC, id ASC"
+                ))?;
+                let rows = stmt.query_map(params![conversation_id, message_id], map_attachment)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for item in &source_attachments {
+                let Some(new_message_id) = id_map.get(&item.message_id) else {
+                    return Err(StorageError::Database(
+                        "附件和消息对不上，分叉已经取消。".to_string(),
+                    ));
+                };
+                let new_attachment_id = uuid::Uuid::new_v4().to_string();
+                let new_rel_path = crate::attachments::copy_attachment_file(
+                    &data_dir,
+                    &item.rel_path,
+                    &new_id,
+                    &new_attachment_id,
+                )?;
+                tx.execute(
+                    "INSERT INTO message_attachments (id, message_id, conversation_id, kind, original_name, mime_type, rel_path, byte_size, extracted_text, width, height, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        new_attachment_id,
+                        new_message_id,
+                        new_id,
+                        item.kind,
+                        item.original_name,
+                        item.mime_type,
+                        new_rel_path,
+                        item.byte_size,
+                        item.extracted_text,
+                        item.width,
+                        item.height,
+                        item.created_at
+                    ],
+                )?;
+            }
+            Ok(Conversation {
+                id: new_id.clone(),
+                agent_id: source.agent_id.clone(),
+                agent_name: source.agent_name.clone(),
+                title,
+                last_message_preview: preview,
+                pinned: false,
+                created_at: now,
+                updated_at: now,
+                unread_count: 0,
+                parent_conversation_id: Some(conversation_id.to_string()),
+                forked_from_message_id: Some(message_id),
+                parent_title: Some(source.title.clone()),
+            })
+        })();
+        let created = match outcome {
+            Ok(created) => created,
+            Err(err) => {
+                drop(tx);
+                crate::attachments::remove_conversation_attachments(&data_dir, &new_id);
+                return Err(err);
+            }
+        };
+        if let Err(err) = tx.commit() {
+            crate::attachments::remove_conversation_attachments(&data_dir, &new_id);
+            return Err(err.into());
+        }
+        Ok(created)
     }
 
     pub fn messages(&self, conversation_id: &str) -> Result<Vec<Message>, StorageError> {
@@ -1587,6 +1797,249 @@ mod tests {
             .find_recent_other_agent_edit(path, "default", 86400)
             .unwrap()
             .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn legacy_conversations_table_gains_fork_columns_idempotently() {
+        let dir = temp_dir("fork-migrate");
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        {
+            let conn = Connection::open(dir.join("data/chat.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversations (
+                    id TEXT PRIMARY KEY,
+                    agent_id TEXT NOT NULL,
+                    agent_name TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    last_message_preview TEXT NOT NULL,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    unread_count INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO conversations (id, agent_id, agent_name, title, last_message_preview, pinned, created_at, updated_at, unread_count)
+                VALUES ('legacy-1', 'default', '小芽', '旧对话', '旧内容', 0, 1000, 2000, 0);",
+            )
+            .unwrap();
+        }
+        let db = ChatDb::open(&dir).unwrap();
+        {
+            let conn = db.conn().unwrap();
+            for column in ["parent_conversation_id", "forked_from_message_id"] {
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM pragma_table_info('conversations') WHERE name = ?1",
+                        params![column],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 1, "missing migrated column {column}");
+            }
+        }
+        let legacy = db.get_conversation("legacy-1").unwrap().unwrap();
+        assert_eq!(legacy.title, "旧对话");
+        assert_eq!(legacy.last_message_preview, "旧内容");
+        assert_eq!(legacy.created_at, 1000);
+        assert_eq!(legacy.updated_at, 2000);
+        assert!(legacy.parent_conversation_id.is_none());
+        assert!(legacy.forked_from_message_id.is_none());
+        assert!(legacy.parent_title.is_none());
+        drop(db);
+
+        let reopened = ChatDb::open(&dir).unwrap();
+        assert_eq!(
+            reopened
+                .get_conversation("legacy-1")
+                .unwrap()
+                .unwrap()
+                .title,
+            "旧对话"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fork_conversation_clones_messages_tool_calls_and_attachments() {
+        let dir = temp_dir("fork-clone");
+        let db = ChatDb::open(&dir).unwrap();
+        let conv = db.create_conversation("default", "小芽", "你好").unwrap();
+        let (user_first, _) = db
+            .add_user_message(&conv.id, "帮我看看这份笔记", "小芽")
+            .unwrap();
+        let att_dir = dir.join("data").join("attachments").join(&conv.id);
+        std::fs::create_dir_all(&att_dir).unwrap();
+        std::fs::write(att_dir.join("att-1.txt"), b"note body").unwrap();
+        db.insert_attachment(&Attachment {
+            id: "att-1".to_string(),
+            message_id: user_first.id,
+            conversation_id: conv.id.clone(),
+            kind: "text_file".to_string(),
+            original_name: "note.txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            rel_path: format!("data/attachments/{}/att-1.txt", conv.id),
+            byte_size: 9,
+            extracted_text: Some("note body".to_string()),
+            width: None,
+            height: None,
+            created_at: 1,
+        })
+        .unwrap();
+        let (assistant_first, _, _) = db
+            .add_assistant_message(&conv.id, "我看过笔记了", false)
+            .unwrap();
+        db.add_tool_call(
+            &conv.id,
+            "read_file",
+            r"D:\notes\note.txt",
+            "succeeded",
+            "读取了 note.txt",
+            Some(r#"{"ok":true}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            db.attach_tool_calls_to_message(&conv.id, assistant_first.id)
+                .unwrap(),
+            1
+        );
+        let (user_second, _) = db.add_user_message(&conv.id, "第二个问题", "小芽").unwrap();
+        db.add_assistant_message(&conv.id, "第二个回答", false)
+            .unwrap();
+        db.insert_revision(&MemoryRevision {
+            id: "rev-1".to_string(),
+            agent_id: "default".to_string(),
+            conversation_id: conv.id.clone(),
+            message_id: assistant_first.id,
+            summary: "记住了一条偏好".to_string(),
+            ops_json: "[]".to_string(),
+            before_markdown: "".to_string(),
+            after_markdown: "偏好".to_string(),
+            undone: false,
+            created_at: 2,
+        })
+        .unwrap();
+        db.rename_conversation(&conv.id, "周末计划").unwrap();
+
+        let branch = db.fork_conversation(&conv.id, assistant_first.id).unwrap();
+        assert_eq!(branch.title, "周末计划 · 分支");
+        assert_eq!(branch.agent_id, "default");
+        assert_eq!(
+            branch.parent_conversation_id.as_deref(),
+            Some(conv.id.as_str())
+        );
+        assert_eq!(branch.forked_from_message_id, Some(assistant_first.id));
+        assert_eq!(branch.parent_title.as_deref(), Some("周末计划"));
+        assert_eq!(branch.last_message_preview, "我看过笔记了");
+
+        let source_messages = db.messages(&conv.id).unwrap();
+        let expected: Vec<&Message> = source_messages
+            .iter()
+            .filter(|item| item.id <= assistant_first.id)
+            .collect();
+        let branch_messages = db.messages(&branch.id).unwrap();
+        assert_eq!(branch_messages.len(), expected.len());
+        assert!(branch_messages.len() >= 2);
+        let last_two = &branch_messages[branch_messages.len() - 2..];
+        assert_eq!(last_two[0].role, "user");
+        assert_eq!(last_two[0].content, "帮我看看这份笔记");
+        assert_eq!(last_two[1].role, "assistant");
+        assert_eq!(last_two[1].content, "我看过笔记了");
+        assert_ne!(last_two[0].id, user_first.id);
+        assert_ne!(last_two[1].id, assistant_first.id);
+        assert!(branch_messages.iter().all(|item| item.id != user_second.id));
+        for (copied_msg, original) in branch_messages.iter().zip(expected.iter()) {
+            assert_eq!(copied_msg.role, original.role);
+            assert_eq!(copied_msg.content, original.content);
+        }
+        assert_eq!(
+            branch_messages
+                .iter()
+                .filter(|item| item.content == "你好")
+                .count(),
+            1
+        );
+        let branch_fts_rows: i64 = {
+            let conn = db.conn().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM messages_fts
+                 JOIN messages m ON m.id = messages_fts.rowid
+                 WHERE m.conversation_id = ?1",
+                params![branch.id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(branch_fts_rows as usize, branch_messages.len());
+        let hits = db.search_conversations("帮我看看这份笔记").unwrap();
+        assert!(hits.contains(&branch.id));
+
+        let branch_attachments = db.attachments_for_conversation(&branch.id).unwrap();
+        assert_eq!(branch_attachments.len(), 1);
+        let copied = &branch_attachments[0];
+        assert_ne!(copied.id, "att-1");
+        let copied_user = branch_messages
+            .iter()
+            .find(|item| item.content == "帮我看看这份笔记")
+            .unwrap();
+        assert_eq!(copied.message_id, copied_user.id);
+        assert!(copied
+            .rel_path
+            .starts_with(&format!("data/attachments/{}/", branch.id)));
+        let copied_path = dir.join(&copied.rel_path);
+        assert_eq!(std::fs::read(&copied_path).unwrap(), b"note body");
+
+        let branch_calls: Vec<MessageToolCall> = {
+            let conn = db.conn().unwrap();
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {TOOL_CALL_COLUMNS} FROM message_tool_calls WHERE conversation_id = ?1"
+                ))
+                .unwrap();
+            let rows = stmt.query_map(params![branch.id], map_tool_call).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(branch_calls.len(), 1);
+        assert_eq!(branch_calls[0].tool_name, "read_file");
+        assert_eq!(branch_calls[0].target_path, r"D:\notes\note.txt");
+        let branch_assistant = branch_messages.last().unwrap();
+        assert_eq!(branch_calls[0].message_id, Some(branch_assistant.id));
+        assert_eq!(branch_calls[0].status, "succeeded");
+        assert_eq!(
+            branch_calls[0].detail_text.as_deref(),
+            Some(r#"{"ok":true}"#)
+        );
+
+        assert!(db.conversation_revisions(&branch.id).unwrap().is_empty());
+        assert_eq!(db.conversation_revisions(&conv.id).unwrap().len(), 1);
+
+        assert!(db.delete_conversation(&conv.id).unwrap());
+        assert!(!att_dir.join("att-1.txt").exists());
+        assert_eq!(std::fs::read(&copied_path).unwrap(), b"note body");
+        assert_eq!(db.messages(&branch.id).unwrap().len(), expected.len());
+        let branch_after = db.get_conversation(&branch.id).unwrap().unwrap();
+        assert_eq!(
+            branch_after.parent_conversation_id.as_deref(),
+            Some(conv.id.as_str())
+        );
+        assert!(branch_after.parent_title.is_none());
+
+        let nested = db
+            .fork_conversation(&branch.id, branch_messages[0].id)
+            .unwrap();
+        assert_eq!(nested.title, "周末计划 · 分支");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fork_rejects_missing_or_foreign_messages() {
+        let dir = temp_dir("fork-invalid");
+        let db = ChatDb::open(&dir).unwrap();
+        let first = db.create_conversation("default", "小芽", "你好").unwrap();
+        let second = db.create_conversation("default", "小芽", "你好").unwrap();
+        let (message, _) = db.add_user_message(&first.id, "问题", "小芽").unwrap();
+        assert!(db.fork_conversation(&first.id, 999_999).is_err());
+        assert!(db.fork_conversation(&second.id, message.id).is_err());
+        assert!(db.fork_conversation("missing", message.id).is_err());
+        assert_eq!(db.list_conversations().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

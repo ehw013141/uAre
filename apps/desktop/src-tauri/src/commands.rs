@@ -567,6 +567,18 @@ pub fn set_conversation_pinned(
 }
 
 #[tauri::command]
+pub fn fork_conversation(
+    state: State<'_, crate::AppState>,
+    conversation_id: String,
+    message_id: i64,
+) -> Result<Conversation, String> {
+    state
+        .db
+        .fork_conversation(&conversation_id, message_id)
+        .map_err(msg)
+}
+
+#[tauri::command]
 pub fn delete_conversation(
     app: AppHandle,
     state: State<'_, crate::AppState>,
@@ -1118,6 +1130,7 @@ fn prepare_generation(
         reasoning_effort: cfg.provider.reasoning_effort,
         cancel: reservation.cancel_token,
         tools: Some(ToolBridge(toolkit)),
+        engine: cfg.engine.clone(),
     };
     Ok(PreparedGeneration {
         conversation_id: conversation_id.to_string(),

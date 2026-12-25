@@ -63,6 +63,16 @@ const currentAgent = computed<AgentMeta>(() => {
 
 const displaySubtitle = computed(() => phaseText(activeRuntime.value?.phase));
 
+const activeParent = computed<{ id: string; title: string } | null>(() => {
+  const conv = conversations.value.find((item) => item.id === activeId.value);
+  if (!conv || !conv.parent_conversation_id || !conv.parent_title) return null;
+  return { id: conv.parent_conversation_id, title: conv.parent_title };
+});
+
+function onFork(messageId: number) {
+  void runtime.forkFromMessage(messageId);
+}
+
 async function handleSend(text: string, attachmentIds: string[]): Promise<boolean> {
   return runtime.send(text, attachmentIds);
 }
@@ -212,6 +222,16 @@ onUnmounted(() => {
         </button>
       </header>
 
+      <button
+        v-if="activeParent"
+        type="button"
+        class="fork-origin shrink-0 border-b border-line bg-canvas px-4 py-1 text-left text-[11px] leading-[18px] text-muted"
+        :title="`切回原对话：${activeParent.title}`"
+        @click="runtime.selectConversation(activeParent.id)"
+      >
+        分支自：{{ activeParent.title }}
+      </button>
+
       <MessageStream
         ref="streamRef"
         :messages="visibleMessages"
@@ -221,6 +241,7 @@ onUnmounted(() => {
         :approvals="activeApprovals"
         :revision-for="revisionFor"
         @undo="onUndoRevision"
+        @fork="onFork"
         @resolve-approval="onResolveApproval"
         @toast="emit('toast', $event)"
       />
