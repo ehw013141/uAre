@@ -4,9 +4,12 @@ import {
   api,
   errorText,
   toGracefulError,
+  type AttachmentRecord,
   type Conversation,
   type GenerationPhase,
   type GracefulError,
+  type MemoryRevision,
+  type MemoryUpdatedPayload,
   type Message,
   type RuntimeSnapshot,
   type StreamPayload,
@@ -19,6 +22,8 @@ export interface Bubble {
   role: "user" | "assistant";
   content: string;
   streaming?: boolean;
+  messageId?: number;
+  attachments?: AttachmentRecord[];
 }
 
 export interface ConversationRuntime {
@@ -64,6 +69,8 @@ function toBubble(message: Message): Bubble {
     key: String(message.id),
     role: message.role === "user" ? "user" : "assistant",
     content: message.content,
+    messageId: message.id,
+    attachments: message.attachments ?? [],
   };
 }
 
@@ -73,6 +80,7 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
   const messages = ref<Bubble[]>([]);
   const runtimes = reactive<Record<string, ConversationRuntime>>({});
   const failures = reactive<Record<string, GracefulError>>({});
+  const revisions = reactive<Record<string, MemoryRevision[]>>({});
   const totalUnread = ref(0);
 
   const maxGeneration: Record<string, number> = {};
@@ -125,9 +133,13 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
     const seq = ++loadSeq;
     loadPendingFor = convId;
     try {
-      const list = await api.messages(convId);
+      const [list, revisionList] = await Promise.all([
+        api.messages(convId),
+        api.memoryRevisions(convId).catch(() => [] as MemoryRevision[]),
+      ]);
       if (seq !== loadSeq || activeId.value !== convId) return;
       messages.value = list.map(toBubble);
+      revisions[convId] = revisionList;
       const deferred = pendingFinals[convId];
       delete pendingFinals[convId];
       if (deferred && !messages.value.some((item) => item.key === deferred.key)) {
@@ -146,6 +158,7 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
       key: String(messageId ?? `done-${convId}-${generationId}`),
       role: "assistant",
       content,
+      messageId,
     };
     if (loadPendingFor === convId) {
       pendingFinals[convId] = bubble;
@@ -252,6 +265,34 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
     totalUnread.value = payload.total_unread;
   }
 
+  function upsertRevision(payload: MemoryUpdatedPayload) {
+    const list = revisions[payload.conversation_id] ?? [];
+    const index = list.findIndex((item) => item.id === payload.revision.id);
+    if (index >= 0) list.splice(index, 1, payload.revision);
+    else list.push(payload.revision);
+    revisions[payload.conversation_id] = list;
+  }
+
+  function revisionForMessage(convId: string, messageId: number | undefined): MemoryRevision | null {
+    if (!convId || typeof messageId !== "number") return null;
+    const list = revisions[convId] ?? [];
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const item = list[i];
+      if (item.message_id === messageId && !item.undone) return item;
+    }
+    return null;
+  }
+
+  async function undoRevision(revision: MemoryRevision) {
+    try {
+      const updated = await api.undoMemoryRevision(revision.id);
+      upsertRevision({ conversation_id: revision.conversation_id, revision: updated });
+      options.onToast("已经撤销这条记忆");
+    } catch (err) {
+      options.onToast(errorText(err));
+    }
+  }
+
   async function start() {
     try {
       unlisteners.push(
@@ -263,6 +304,11 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
         ),
       );
       unlisteners.push(await listenNotifySound());
+      unlisteners.push(
+        await listen<MemoryUpdatedPayload>("uare://memory_updated", (event) =>
+          upsertRevision(event.payload),
+        ),
+      );
     } catch {
       options.onToast("实时消息监听没启动成功，重开一下应用试试");
     }
@@ -376,22 +422,24 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
     options.onToast(graceful?.message ?? errorText(err));
   }
 
-  async function send(text: string) {
+  async function send(text: string, attachmentIds: string[] = []): Promise<boolean> {
     armNotifySound();
     const convId = activeId.value;
     const body = text.trim();
-    if (!convId || !body) return;
+    if (!convId || (!body && attachmentIds.length === 0)) return false;
     if (runtimes[convId]) {
       options.onToast("上一条还在回复中，先点停止或稍等一会儿。");
-      return;
+      return false;
     }
     delete failures[convId];
     try {
-      const ack = await api.sendMessage(convId, body);
+      const ack = await api.sendMessage(convId, body, attachmentIds);
       await acceptAck(convId, ack);
       if (activeId.value === convId) await reloadMessages(convId);
+      return true;
     } catch (err) {
       reportInvokeError(convId, err);
+      return false;
     }
   }
 
@@ -428,6 +476,7 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
     visibleMessages,
     runtimes,
     failures,
+    revisions,
     totalUnread,
     activeRuntime,
     activeFailure,
@@ -443,5 +492,7 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
     retry,
     stop,
     clearFailure,
+    revisionForMessage,
+    undoRevision,
   };
 }

@@ -9,10 +9,12 @@ import {
   type ReasoningEffort,
 } from "../api";
 import { providerPresets } from "../constants/providers";
+import MemoryDrawer from "./MemoryDrawer.vue";
 
 const props = defineProps<{
   open: boolean;
   activeId: string;
+  activeName: string;
   presets: AgentMeta[];
   provider: ProviderConfig;
   notifications: NotificationsConfig;
@@ -227,6 +229,13 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
           </button>
         </div>
       </section>
+
+      <MemoryDrawer
+        :active="open"
+        :agent-id="activeId"
+        :agent-name="activeName"
+        @toast="emit('toast', $event)"
+      />
 
       <section>
         <h2 class="mb-2 text-[12px] font-medium text-muted">模型与思考深度</h2>

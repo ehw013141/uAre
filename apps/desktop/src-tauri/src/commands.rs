@@ -1,17 +1,26 @@
+use std::collections::HashSet;
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use uare_engine::memory_extractor::{extract_ops, should_extract};
 use uare_engine::prompt::{build_system_prompt, completes_onboarding};
-use uare_engine::{stream_chat, ChatMessage, ChatRequest, EngineEvent, ErrorAction, ErrorGraceful};
+use uare_engine::{
+    stream_chat, ChatMessage, ChatRequest, EngineEvent, ErrorAction, ErrorGraceful,
+    MessageAttachment,
+};
 use uare_storage::agents::{
     instantiate_preset, list_presets, read_active_agent, read_agent,
     switch_agent as storage_switch_agent,
 };
-use uare_storage::db::{ChatDb, Conversation, Message};
+use uare_storage::attachments::{self, StagedAttachment};
+use uare_storage::db::{ChatDb, Conversation, MemoryRevision, Message};
+use uare_storage::memory::{self, MemoryDoc, MEMORY_SOFT_LIMIT};
 use uare_storage::{
     bootstrap_app, load_config, save_config, test_and_save_provider as storage_test_and_save,
+    update_auto_remember as storage_update_auto_remember,
     update_preferences as storage_update_preferences, vault, AgentMeta, AppPaths, Config,
     NotificationsConfig, ProviderConfig, ProviderInput, ReasoningEffort, StorageError,
 };
@@ -24,6 +33,7 @@ use crate::tray;
 const STREAM_EVENT: &str = "uare://stream";
 const UNREAD_CLEARED_EVENT: &str = "uare://unread_cleared";
 const NOTIFY_SOUND_EVENT: &str = "uare://notify_sound";
+const MEMORY_UPDATED_EVENT: &str = "uare://memory_updated";
 const DEEP_THINKING_DELAY: Duration = Duration::from_secs(10);
 
 fn msg(err: StorageError) -> String {
@@ -39,6 +49,7 @@ fn graceful(err: StorageError) -> ErrorGraceful {
     ErrorGraceful {
         message: msg(err),
         action: ErrorAction::Retry,
+        code: None,
     }
 }
 
@@ -46,6 +57,7 @@ fn busy() -> ErrorGraceful {
     ErrorGraceful {
         message: "上一条还在回复中，先点停止或稍等一会儿。".to_string(),
         action: ErrorAction::Retry,
+        code: None,
     }
 }
 
@@ -53,6 +65,7 @@ fn too_many() -> ErrorGraceful {
     ErrorGraceful {
         message: "同时进行的对话有点多，等一条完成再发吧".to_string(),
         action: ErrorAction::Retry,
+        code: None,
     }
 }
 
@@ -60,6 +73,7 @@ fn missing_conversation() -> ErrorGraceful {
     ErrorGraceful {
         message: "找不到这个对话，可能已经被删除了。".to_string(),
         action: ErrorAction::Retry,
+        code: None,
     }
 }
 
@@ -98,12 +112,32 @@ struct NotifySoundPayload {
     conversation_id: String,
 }
 
+#[derive(Clone, Serialize)]
+pub struct MemoryUpdatedPayload {
+    pub conversation_id: String,
+    pub revision: MemoryRevision,
+}
+
+#[derive(Serialize)]
+pub struct MemoryStateView {
+    agent_id: String,
+    markdown: String,
+    about: Vec<String>,
+    preference: Vec<String>,
+    recent: Vec<String>,
+    used_chars: usize,
+    limit: usize,
+    percent: usize,
+    auto_remember: bool,
+}
+
 struct PreparedGeneration {
     conversation_id: String,
     generation_id: u64,
     request: ChatRequest,
     flash_enabled: bool,
     sound_enabled: bool,
+    trigger_memory: bool,
 }
 
 pub(crate) fn emit_stream(app: &AppHandle, event: StreamEvent) {
@@ -118,6 +152,110 @@ fn emit_unread_cleared(app: &AppHandle, conversation_id: &str, total_unread: i64
             total_unread,
         },
     );
+}
+
+#[tauri::command]
+pub fn stage_attachment_file(path: String) -> Result<StagedAttachment, String> {
+    let paths = AppPaths::resolve();
+    attachments::stage_file(&paths.data_dir, Path::new(&path)).map_err(msg)
+}
+
+#[tauri::command]
+pub fn stage_pasted_image(data_url: String) -> Result<StagedAttachment, String> {
+    let paths = AppPaths::resolve();
+    attachments::stage_data_url(&paths.data_dir, &data_url).map_err(msg)
+}
+
+#[tauri::command]
+pub fn read_attachment_preview(
+    state: State<'_, crate::AppState>,
+    attachment_id: String,
+) -> Result<String, String> {
+    let paths = AppPaths::resolve();
+    let item = state
+        .db
+        .get_attachment(&attachment_id)
+        .map_err(msg)?
+        .ok_or_else(|| "这张图片已经找不到了。".to_string())?;
+    attachments::read_attachment_data_url(&paths.data_dir, &item).map_err(msg)
+}
+
+fn memory_state(data_dir: &Path, agent_id: &str) -> Result<MemoryStateView, String> {
+    let doc = memory::load_doc(data_dir, agent_id).map_err(msg)?;
+    let markdown = doc.render();
+    let used_chars = markdown.chars().count();
+    let percent = (used_chars * 100 / MEMORY_SOFT_LIMIT).min(100);
+    let cfg = load_config(data_dir).map_err(msg)?;
+    Ok(MemoryStateView {
+        agent_id: agent_id.to_string(),
+        markdown,
+        about: doc.about,
+        preference: doc.preference,
+        recent: doc.recent,
+        used_chars,
+        limit: MEMORY_SOFT_LIMIT,
+        percent,
+        auto_remember: cfg.memory.auto_remember,
+    })
+}
+
+#[tauri::command]
+pub fn get_memory(agent_id: String) -> Result<MemoryStateView, String> {
+    let paths = AppPaths::resolve();
+    memory_state(&paths.data_dir, &agent_id)
+}
+
+#[tauri::command]
+pub fn save_memory(
+    agent_id: String,
+    about: Vec<String>,
+    preference: Vec<String>,
+    recent: Vec<String>,
+) -> Result<MemoryStateView, String> {
+    let paths = AppPaths::resolve();
+    let doc = MemoryDoc {
+        about,
+        preference,
+        recent,
+    };
+    memory::save_manual(&paths.data_dir, &agent_id, &doc).map_err(msg)?;
+    memory_state(&paths.data_dir, &agent_id)
+}
+
+#[tauri::command]
+pub fn set_auto_remember(enabled: bool) -> Result<bool, String> {
+    let paths = AppPaths::resolve();
+    storage_update_auto_remember(&paths.data_dir, enabled).map_err(msg)?;
+    Ok(enabled)
+}
+
+#[tauri::command]
+pub fn get_memory_revisions(
+    state: State<'_, crate::AppState>,
+    conversation_id: String,
+) -> Result<Vec<MemoryRevision>, String> {
+    state
+        .db
+        .conversation_revisions(&conversation_id)
+        .map_err(msg)
+}
+
+#[tauri::command]
+pub fn undo_memory_revision(
+    app: AppHandle,
+    state: State<'_, crate::AppState>,
+    revision_id: String,
+) -> Result<MemoryRevision, String> {
+    let paths = AppPaths::resolve();
+    let revision = memory::undo_revision(&paths.data_dir, &state.db, &revision_id).map_err(msg)?;
+    let _ = app.emit(
+        MEMORY_UPDATED_EVENT,
+        MemoryUpdatedPayload {
+            conversation_id: revision.conversation_id.clone(),
+            revision: revision.clone(),
+        },
+    );
+    Ok(revision)
 }
 
 #[tauri::command]
@@ -372,17 +510,21 @@ fn prepare_generation(
     state: &crate::AppState,
     conversation_id: &str,
     new_user_text: Option<&str>,
+    attachment_ids: &[String],
 ) -> Result<PreparedGeneration, ErrorGraceful> {
-    if let Some(text) = new_user_text {
-        if text.trim().is_empty() {
-            return Err(ErrorGraceful {
-                message: "说点什么再发送吧。".to_string(),
-                action: ErrorAction::Retry,
-            });
-        }
+    let trimmed_text = new_user_text.map(|text| text.trim()).unwrap_or("");
+    if new_user_text.is_some() && trimmed_text.is_empty() && attachment_ids.is_empty() {
+        return Err(ErrorGraceful {
+            message: "说点什么再发送吧。".to_string(),
+            action: ErrorAction::Retry,
+            code: None,
+        });
     }
     let paths = AppPaths::resolve();
     let data_dir = &paths.data_dir;
+    if !attachment_ids.is_empty() {
+        attachments::validate_staged(data_dir, attachment_ids).map_err(graceful)?;
+    }
     let conversation = state
         .db
         .get_conversation(conversation_id)
@@ -396,6 +538,7 @@ fn prepare_generation(
             return Err(ErrorGraceful {
                 message: "还没有填访问密钥，请先去设置里连接模型服务".to_string(),
                 action: ErrorAction::CheckKey,
+                code: None,
             })
         }
         Err(err) => return Err(graceful(err)),
@@ -413,12 +556,27 @@ fn prepare_generation(
     let generation_id = reservation.generation_id;
 
     if let Some(text) = new_user_text {
-        if let Err(err) = state
+        let inserted = state
             .db
-            .add_user_message(conversation_id, text.trim(), &agent.name)
-        {
-            state.registry.finish(conversation_id, generation_id);
-            return Err(graceful(err));
+            .add_user_message(conversation_id, text.trim(), &agent.name);
+        let message = match inserted {
+            Ok((message, _)) => message,
+            Err(err) => {
+                state.registry.finish(conversation_id, generation_id);
+                return Err(graceful(err));
+            }
+        };
+        if !attachment_ids.is_empty() {
+            if let Err(err) = attachments::bind_attachments(
+                data_dir,
+                &state.db,
+                conversation_id,
+                message.id,
+                attachment_ids,
+            ) {
+                state.registry.finish(conversation_id, generation_id);
+                return Err(graceful(err));
+            }
         }
     }
 
@@ -427,6 +585,7 @@ fn prepare_generation(
         &agent.id,
         cfg.active.onboarding_completed,
         prior_user_count,
+        &cfg.provider.model,
     ) {
         Ok(prompt) => prompt,
         Err(err) => {
@@ -434,6 +593,7 @@ fn prepare_generation(
             return Err(ErrorGraceful {
                 message: err.to_string(),
                 action: ErrorAction::Retry,
+                code: None,
             });
         }
     };
@@ -456,14 +616,39 @@ fn prepare_generation(
     let mut messages = vec![ChatMessage {
         role: "system".to_string(),
         content: system_prompt,
+        attachments: Vec::new(),
     }];
-    for item in history {
+    let user_indices: Vec<usize> = history
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.role == "user")
+        .map(|(idx, _)| idx)
+        .collect();
+    let active_from = user_indices.len().saturating_sub(3);
+    let active_users: HashSet<usize> = user_indices[active_from..].iter().copied().collect();
+    for (idx, item) in history.into_iter().enumerate() {
         if item.role != "user" && item.role != "assistant" {
             continue;
+        }
+        let mut attachments = Vec::new();
+        for record in item.attachments {
+            let image_base64 = if record.kind == "image" && active_users.contains(&idx) {
+                attachments::read_attachment_base64(data_dir, &record).ok()
+            } else {
+                None
+            };
+            attachments.push(MessageAttachment {
+                kind: record.kind,
+                name: record.original_name,
+                mime_type: record.mime_type,
+                extracted_text: record.extracted_text,
+                image_base64,
+            });
         }
         messages.push(ChatMessage {
             role: item.role,
             content: item.content,
+            attachments,
         });
     }
 
@@ -481,6 +666,7 @@ fn prepare_generation(
         request,
         flash_enabled: cfg.notifications.flash_enabled,
         sound_enabled: cfg.notifications.sound_enabled,
+        trigger_memory: new_user_text.is_some(),
     })
 }
 
@@ -528,6 +714,7 @@ async fn run_generation_task(app: AppHandle, prepared: PreparedGeneration) {
         request,
         flash_enabled,
         sound_enabled,
+        trigger_memory,
     } = prepared;
 
     emit_stream(&app, StreamEvent::started(&conversation_id, generation_id));
@@ -713,6 +900,15 @@ async fn run_generation_task(app: AppHandle, prepared: PreparedGeneration) {
                         ),
                     );
                     apply_completion_notice(&app, &conversation_id, total_unread, notice);
+                    if trigger_memory {
+                        if let Some(assistant_id) = message_id {
+                            spawn_memory_extraction(
+                                app.clone(),
+                                conversation_id.clone(),
+                                assistant_id,
+                            );
+                        }
+                    }
                 }
                 Err(err) => {
                     emit_stream(
@@ -739,14 +935,120 @@ async fn run_generation_task(app: AppHandle, prepared: PreparedGeneration) {
     }
 }
 
+fn spawn_memory_extraction(app: AppHandle, conversation_id: String, assistant_message_id: i64) {
+    tauri::async_runtime::spawn(async move {
+        run_memory_extraction(app, conversation_id, assistant_message_id).await;
+    });
+}
+
+async fn run_memory_extraction(app: AppHandle, conversation_id: String, assistant_message_id: i64) {
+    let paths = AppPaths::resolve();
+    let data_dir = paths.data_dir.clone();
+    let cfg = match load_config(&data_dir) {
+        Ok(cfg) => cfg,
+        Err(_) => return,
+    };
+    if !cfg.memory.auto_remember {
+        return;
+    }
+    let db = {
+        let state = app.state::<crate::AppState>();
+        state.db.clone()
+    };
+    let history = match db.messages(&conversation_id) {
+        Ok(items) => items,
+        Err(_) => return,
+    };
+    let last_user = match history.iter().rev().find(|item| item.role == "user") {
+        Some(item) => item,
+        None => return,
+    };
+    let revisions = db
+        .conversation_revisions(&conversation_id)
+        .unwrap_or_default();
+    let last_revision_message = revisions
+        .iter()
+        .map(|item| item.message_id)
+        .max()
+        .unwrap_or(0);
+    let rounds_since_last = history
+        .iter()
+        .filter(|item| item.role == "user" && item.id > last_revision_message)
+        .count();
+    if !should_extract(&last_user.content, rounds_since_last) {
+        return;
+    }
+    let conversation = match db.get_conversation(&conversation_id).ok().flatten() {
+        Some(item) => item,
+        None => return,
+    };
+    let doc = match memory::load_doc(&data_dir, &conversation.agent_id) {
+        Ok(doc) => doc,
+        Err(_) => return,
+    };
+    let markdown = doc.render();
+    let dialogue = history
+        .iter()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|item| {
+            let speaker = if item.role == "user" {
+                "用户"
+            } else {
+                "助手"
+            };
+            format!("{speaker}：{}", item.content)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let api_key = match vault::load_api_key() {
+        Ok(Some(key)) if !key.trim().is_empty() => key,
+        _ => return,
+    };
+    let Some(ops) = extract_ops(
+        &cfg.provider.base_url,
+        &cfg.provider.model,
+        &api_key,
+        &markdown,
+        &dialogue,
+    )
+    .await
+    else {
+        return;
+    };
+    let revision = match memory::apply_and_record(
+        &data_dir,
+        &db,
+        &conversation.agent_id,
+        &conversation_id,
+        assistant_message_id,
+        &ops,
+    ) {
+        Ok(Some(revision)) => revision,
+        _ => return,
+    };
+    let _ = app.emit(
+        MEMORY_UPDATED_EVENT,
+        MemoryUpdatedPayload {
+            conversation_id,
+            revision,
+        },
+    );
+}
+
 #[tauri::command]
 pub async fn send_message(
     app: AppHandle,
     state: State<'_, crate::AppState>,
     conversation_id: String,
     text: String,
+    attachment_ids: Option<Vec<String>>,
 ) -> Result<SendAck, ErrorGraceful> {
-    let prepared = prepare_generation(&state, &conversation_id, Some(&text))?;
+    let ids = attachment_ids.unwrap_or_default();
+    let prepared = prepare_generation(&state, &conversation_id, Some(&text), &ids)?;
     let generation_id = prepared.generation_id;
     let conversation = state.db.get_conversation(&conversation_id).ok().flatten();
     spawn_generation(&app, prepared);
@@ -771,9 +1073,10 @@ pub async fn retry_reply(
         return Err(ErrorGraceful {
             message: "这个对话还没有可以重试的消息。".to_string(),
             action: ErrorAction::Retry,
+            code: None,
         });
     }
-    let prepared = prepare_generation(&state, &conversation_id, None)?;
+    let prepared = prepare_generation(&state, &conversation_id, None, &[])?;
     let generation_id = prepared.generation_id;
     let conversation = state.db.get_conversation(&conversation_id).ok().flatten();
     spawn_generation(&app, prepared);

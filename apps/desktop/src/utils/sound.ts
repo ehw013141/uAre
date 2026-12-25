@@ -61,7 +61,7 @@ function scheduleDrop(audio: AudioContext): void {
     oscillator.frequency.exponentialRampToValueAtTime(1320, now + 0.04);
     oscillator.frequency.exponentialRampToValueAtTime(680, now + 0.16);
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(0.35, now + 0.008);
+    gain.gain.linearRampToValueAtTime(0.5, now + 0.008);
     gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.19);
     harmonic.type = "sine";
     harmonic.frequency.setValueAtTime(1840, now);

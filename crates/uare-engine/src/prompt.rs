@@ -28,6 +28,7 @@ pub fn build_system_prompt(
     agent_id: &str,
     onboarding_completed: bool,
     user_message_count: i64,
+    model: &str,
 ) -> Result<String, EngineError> {
     if !safe_agent_id(agent_id) {
         return Err(EngineError::Prompt("伙伴标识不合法。".to_string()));
@@ -60,6 +61,13 @@ pub fn build_system_prompt(
         }
     }
 
+    let model_name = if model.trim().is_empty() {
+        "未知模型"
+    } else {
+        model.trim()
+    };
+    sections.push(format!("当前运行在 uAre 桌面端，底层模型为：{model_name}"));
+
     Ok(sections.join("\n\n---\n\n"))
 }
 
@@ -89,12 +97,12 @@ mod tests {
     #[test]
     fn includes_soul_memory_and_onboarding_for_first_three_messages() {
         let dir = temp_dir("onboarding");
-        let prompt = build_system_prompt(&dir, "default", false, 0).unwrap();
+        let prompt = build_system_prompt(&dir, "default", false, 0, "deepseek-flash").unwrap();
         assert!(prompt.contains("我是小芽"));
         assert!(prompt.contains("对方喜欢简短回复"));
         assert!(prompt.contains("第一轮问候"));
 
-        let third = build_system_prompt(&dir, "default", false, 2).unwrap();
+        let third = build_system_prompt(&dir, "default", false, 2, "deepseek-flash").unwrap();
         assert!(third.contains("第一轮问候"));
 
         let _ = fs::remove_dir_all(&dir);
@@ -105,14 +113,15 @@ mod tests {
         let dir = temp_dir("complete");
         let mut completed = false;
         for round in 0..3 {
-            let prompt = build_system_prompt(&dir, "default", completed, round).unwrap();
+            let prompt =
+                build_system_prompt(&dir, "default", completed, round, "deepseek-flash").unwrap();
             assert!(prompt.contains("第一轮问候"), "round {round} should inject");
             if completes_onboarding("default", completed, round) {
                 completed = true;
             }
         }
         assert!(completed);
-        let after = build_system_prompt(&dir, "default", completed, 3).unwrap();
+        let after = build_system_prompt(&dir, "default", completed, 3, "deepseek-flash").unwrap();
         assert!(!after.contains("第一轮问候"));
         assert!(!completes_onboarding("default", completed, 3));
         assert!(!completes_onboarding("xiaoman", false, 10));
@@ -122,11 +131,11 @@ mod tests {
     #[test]
     fn onboarding_retires_after_threshold_or_when_completed() {
         let dir = temp_dir("retire");
-        let after_three = build_system_prompt(&dir, "default", false, 3).unwrap();
+        let after_three = build_system_prompt(&dir, "default", false, 3, "deepseek-flash").unwrap();
         assert!(!after_three.contains("第一轮问候"));
         assert!(after_three.contains("我是小芽"));
 
-        let completed = build_system_prompt(&dir, "default", true, 0).unwrap();
+        let completed = build_system_prompt(&dir, "default", true, 0, "deepseek-flash").unwrap();
         assert!(!completed.contains("第一轮问候"));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -137,10 +146,19 @@ mod tests {
         fs::create_dir_all(dir.join("agents/xiaoman")).unwrap();
         fs::write(dir.join("agents/xiaoman/SOUL.md"), "我是小满").unwrap();
         fs::write(dir.join("agents/xiaoman/onboarding.md"), "不该出现").unwrap();
-        let prompt = build_system_prompt(&dir, "xiaoman", false, 0).unwrap();
+        let prompt = build_system_prompt(&dir, "xiaoman", false, 0, "gpt-4o-mini").unwrap();
         assert!(prompt.contains("我是小满"));
         assert!(!prompt.contains("不该出现"));
-        assert!(build_system_prompt(&dir, "../evil", false, 0).is_err());
+        assert!(build_system_prompt(&dir, "../evil", false, 0, "gpt-4o-mini").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_prompt_ends_with_current_model_metadata() {
+        let dir = temp_dir("model");
+        let prompt = build_system_prompt(&dir, "default", true, 5, "deepseek-chat").unwrap();
+        assert!(prompt.ends_with("当前运行在 uAre 桌面端，底层模型为：deepseek-chat"));
+        assert!(prompt.contains("deepseek-chat"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -20,6 +20,8 @@ pub struct Config {
     pub provider: ProviderConfig,
     #[serde(default)]
     pub notifications: NotificationsConfig,
+    #[serde(default)]
+    pub memory: MemoryConfig,
 }
 
 fn default_schema_version() -> u32 {
@@ -33,6 +35,7 @@ impl Default for Config {
             active: ActiveConfig::default(),
             provider: ProviderConfig::default(),
             notifications: NotificationsConfig::default(),
+            memory: MemoryConfig::default(),
         }
     }
 }
@@ -163,6 +166,21 @@ impl Default for NotificationsConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryConfig {
+    #[serde(default = "default_true")]
+    pub auto_remember: bool,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            auto_remember: true,
+        }
+    }
+}
+
 pub fn config_path(data_dir: &Path) -> PathBuf {
     data_dir.join("config.toml")
 }
@@ -198,6 +216,13 @@ pub fn update_preferences(
     let mut cfg = load_config(data_dir)?;
     cfg.provider.reasoning_effort = reasoning_effort;
     cfg.notifications = notifications;
+    save_config(data_dir, &cfg)?;
+    Ok(cfg)
+}
+
+pub fn update_auto_remember(data_dir: &Path, enabled: bool) -> Result<Config, StorageError> {
+    let mut cfg = load_config(data_dir)?;
+    cfg.memory.auto_remember = enabled;
     save_config(data_dir, &cfg)?;
     Ok(cfg)
 }

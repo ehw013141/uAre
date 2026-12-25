@@ -29,6 +29,7 @@ pub fn run() {
         .setup(|app| {
             let paths = AppPaths::resolve();
             paths.ensure_data_dir()?;
+            uare_storage::attachments::cleanup_staging(&paths.data_dir);
             let db = ChatDb::open(&paths.data_dir)?;
             let total_unread = db.total_unread_count().unwrap_or(0);
             app.manage(AppState {
@@ -94,7 +95,15 @@ pub fn run() {
             commands::set_sidebar_collapsed,
             commands::set_viewing_conversation,
             commands::get_runtime_snapshots,
-            commands::hide_to_tray
+            commands::hide_to_tray,
+            commands::stage_attachment_file,
+            commands::stage_pasted_image,
+            commands::read_attachment_preview,
+            commands::get_memory,
+            commands::save_memory,
+            commands::set_auto_remember,
+            commands::get_memory_revisions,
+            commands::undo_memory_revision
         ])
         .run(tauri::generate_context!())
         .expect("failed to launch uAre");
@@ -130,8 +139,14 @@ mod tests {
     fn prompt_for(dir: &Path, conversation: &Conversation) -> (AgentMeta, String) {
         let cfg = load_config(dir).unwrap();
         let agent = agent_for_conversation(dir, conversation).unwrap();
-        let prompt =
-            build_system_prompt(dir, &agent.id, cfg.active.onboarding_completed, 0).unwrap();
+        let prompt = build_system_prompt(
+            dir,
+            &agent.id,
+            cfg.active.onboarding_completed,
+            0,
+            &cfg.provider.model,
+        )
+        .unwrap();
         (agent, prompt)
     }
 

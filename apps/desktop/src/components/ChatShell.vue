@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import SettingsDrawer from "./SettingsDrawer.vue";
 import SidebarList from "./SidebarList.vue";
 import MessageStream from "./MessageStream.vue";
@@ -7,9 +8,11 @@ import {
   api,
   errorText,
   type AgentMeta,
+  type MemoryRevision,
   type NotificationsConfig,
   type ProviderConfig,
   type ReasoningEffort,
+  type StagedAttachment,
 } from "../api";
 import { avatarColor, phaseText, useChatRuntime } from "../composables/useChatRuntime";
 import { armNotifySound } from "../utils/sound";
@@ -37,14 +40,90 @@ const {
   activeFailure,
   streaming,
   hasOtherUnread,
+  revisionForMessage,
+  undoRevision,
 } = runtime;
 
 const drawerOpen = ref(false);
 const sidebarCollapsed = ref(false);
 const draft = ref("");
+const staged = ref<StagedAttachment[]>([]);
+const dragActive = ref(false);
+const staging = ref(false);
 const textareaRef = ref<HTMLTextAreaElement | null>(null);
 const sidebarRef = ref<InstanceType<typeof SidebarList> | null>(null);
 const streamRef = ref<InstanceType<typeof MessageStream> | null>(null);
+let unlistenDrop: (() => void) | null = null;
+
+function revisionFor(messageId?: number): MemoryRevision | null {
+  return revisionForMessage(activeId.value, messageId);
+}
+
+function addStaged(item: StagedAttachment) {
+  if (staged.value.length >= 4) {
+    emit("toast", "一条消息最多带 4 个附件。");
+    return;
+  }
+  if (staged.value.some((entry) => entry.id === item.id)) return;
+  staged.value.push(item);
+}
+
+function removeStaged(id: string) {
+  staged.value = staged.value.filter((item) => item.id !== id);
+}
+
+function readAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () => reject(new Error("read failed"));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function onPaste(event: ClipboardEvent) {
+  const items = Array.from(event.clipboardData?.items ?? []);
+  for (const item of items) {
+    if (!item.type.startsWith("image/")) continue;
+    const file = item.getAsFile();
+    if (!file) continue;
+    event.preventDefault();
+    if (staged.value.length >= 4) {
+      emit("toast", "一条消息最多带 4 个附件。");
+      return;
+    }
+    staging.value = true;
+    try {
+      const dataUrl = await readAsDataUrl(file);
+      addStaged(await api.stagePastedImage(dataUrl));
+    } catch (err) {
+      emit("toast", errorText(err));
+    } finally {
+      staging.value = false;
+    }
+    return;
+  }
+}
+
+async function stagePaths(paths: string[]) {
+  if (!paths.length) return;
+  staging.value = true;
+  try {
+    for (const path of paths) {
+      if (staged.value.length >= 4) {
+        emit("toast", "一条消息最多带 4 个附件。");
+        break;
+      }
+      try {
+        addStaged(await api.stageAttachmentFile(path));
+      } catch (err) {
+        emit("toast", errorText(err));
+      }
+    }
+  } finally {
+    staging.value = false;
+  }
+}
 
 const currentAgent = computed<AgentMeta>(() => {
   const conv = conversations.value.find((item) => item.id === activeId.value);
@@ -67,12 +146,15 @@ function resetInputHeight() {
   });
 }
 
-function send() {
+async function send() {
   const text = draft.value.trim();
-  if (!text) return;
+  const ids = staged.value.map((item) => item.id);
+  if ((!text && ids.length === 0) || staging.value) return;
+  const ok = await runtime.send(text, ids);
+  if (!ok) return;
   draft.value = "";
+  staged.value = [];
   resetInputHeight();
-  void runtime.send(text);
 }
 
 function retryFromBanner() {
@@ -82,6 +164,15 @@ function retryFromBanner() {
 function fixKeyFromBanner() {
   runtime.clearFailure(activeId.value);
   drawerOpen.value = true;
+}
+
+function openProviderFromBanner() {
+  runtime.clearFailure(activeId.value);
+  drawerOpen.value = true;
+}
+
+function onUndoRevision(revision: MemoryRevision) {
+  void undoRevision(revision);
 }
 
 function onKeydown(event: KeyboardEvent) {
@@ -144,6 +235,22 @@ onMounted(() => {
   window.addEventListener("keydown", onWindowKeydown);
   window.addEventListener("pointerdown", onFirstGesture, { once: true, capture: true });
   window.addEventListener("keydown", onFirstGesture, { once: true, capture: true });
+  getCurrentWebview()
+    .onDragDropEvent((event) => {
+      const payload = event.payload;
+      if (payload.type === "enter" || payload.type === "over") {
+        dragActive.value = true;
+      } else if (payload.type === "leave") {
+        dragActive.value = false;
+      } else if (payload.type === "drop") {
+        dragActive.value = false;
+        void stagePaths(payload.paths);
+      }
+    })
+    .then((stop) => {
+      unlistenDrop = stop;
+    })
+    .catch(() => {});
   void runtime.start();
 });
 
@@ -151,6 +258,7 @@ onUnmounted(() => {
   window.removeEventListener("keydown", onWindowKeydown);
   window.removeEventListener("pointerdown", onFirstGesture, { capture: true });
   window.removeEventListener("keydown", onFirstGesture, { capture: true });
+  unlistenDrop?.();
   runtime.teardown();
 });
 </script>
@@ -216,6 +324,8 @@ onUnmounted(() => {
         :agent="currentAgent"
         :phase="activeRuntime?.phase ?? null"
         :conversation-id="activeId"
+        :revision-for="revisionFor"
+        @undo="onUndoRevision"
         @toast="emit('toast', $event)"
       />
 
@@ -232,6 +342,22 @@ onUnmounted(() => {
           >
             去检查密钥
           </button>
+          <template v-else-if="activeFailure.action === 'open_provider_settings'">
+            <button
+              type="button"
+              class="shrink-0 rounded-[8px] bg-[#B91C1C] px-2 py-1 text-[11px] font-medium text-white"
+              @click="openProviderFromBanner"
+            >
+              去换个模型
+            </button>
+            <button
+              type="button"
+              class="shrink-0 rounded-[8px] bg-white px-2 py-1 text-[11px] font-medium text-[#B91C1C] ring-1 ring-[#FECACA]"
+              @click="retryFromBanner"
+            >
+              重试
+            </button>
+          </template>
           <button
             v-else
             type="button"
@@ -243,7 +369,43 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <footer class="shrink-0 border-t border-line bg-white px-3 py-3">
+      <footer
+        class="relative shrink-0 border-t border-line bg-white px-3 py-3"
+        @paste="onPaste"
+      >
+        <div
+          v-if="dragActive"
+          class="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-t-[10px] border-2 border-dashed border-accent bg-white/90 text-[13px] font-medium text-accent"
+        >
+          松手放进图片、文本或 PDF
+        </div>
+        <div v-if="staged.length > 0" class="mb-2 flex flex-wrap items-center gap-1.5">
+          <div
+            v-for="item in staged"
+            :key="item.id"
+            class="relative flex items-center gap-1.5 rounded-[10px] border border-line bg-canvas py-1 pr-1 pl-1.5"
+          >
+            <img
+              v-if="item.kind === 'image' && item.preview_data_url"
+              :src="item.preview_data_url"
+              :alt="item.original_name"
+              class="h-9 w-9 rounded-[6px] object-cover"
+            />
+            <span v-else class="rounded-[6px] bg-white px-1.5 py-1 text-[10px] font-medium text-muted">
+              {{ item.kind === "pdf" ? "PDF" : "文本" }}
+            </span>
+            <span class="max-w-[120px] truncate text-[11px] text-ink">{{ item.original_name }}</span>
+            <button
+              type="button"
+              class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[12px] leading-none text-muted hover:bg-white hover:text-ink"
+              :aria-label="`移除 ${item.original_name}`"
+              @click="removeStaged(item.id)"
+            >
+              ×
+            </button>
+          </div>
+          <span v-if="staging" class="text-[11px] text-muted">正在处理…</span>
+        </div>
         <div class="flex items-end gap-2">
           <textarea
             ref="textareaRef"
@@ -269,7 +431,7 @@ onUnmounted(() => {
             type="button"
             class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-accent text-white transition-opacity hover:opacity-90 disabled:opacity-40"
             aria-label="发送"
-            :disabled="!draft.trim()"
+            :disabled="(!draft.trim() && staged.length === 0) || staging"
             @click="send"
           >
             <svg
@@ -293,6 +455,7 @@ onUnmounted(() => {
     <SettingsDrawer
       :open="drawerOpen"
       :active-id="currentAgent.id"
+      :active-name="currentAgent.name"
       :presets="presets"
       :provider="provider"
       :notifications="notifications"

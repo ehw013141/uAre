@@ -32,6 +32,38 @@ pub struct Message {
     pub role: String,
     pub content: String,
     pub created_at: i64,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Attachment {
+    pub id: String,
+    pub message_id: i64,
+    pub conversation_id: String,
+    pub kind: String,
+    pub original_name: String,
+    pub mime_type: String,
+    pub rel_path: String,
+    pub byte_size: i64,
+    pub extracted_text: Option<String>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryRevision {
+    pub id: String,
+    pub agent_id: String,
+    pub conversation_id: String,
+    pub message_id: i64,
+    pub summary: String,
+    pub ops_json: String,
+    pub before_markdown: String,
+    pub after_markdown: String,
+    pub undone: bool,
+    pub created_at: i64,
 }
 
 #[derive(Clone)]
@@ -94,6 +126,52 @@ fn map_message(row: &Row<'_>) -> rusqlite::Result<Message> {
         role: row.get(2)?,
         content: row.get(3)?,
         created_at: row.get(4)?,
+        attachments: Vec::new(),
+    })
+}
+
+fn safe_component(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+const ATTACHMENT_COLUMNS: &str =
+    "id, message_id, conversation_id, kind, original_name, mime_type, rel_path, byte_size, extracted_text, width, height, created_at";
+
+fn map_attachment(row: &Row<'_>) -> rusqlite::Result<Attachment> {
+    Ok(Attachment {
+        id: row.get(0)?,
+        message_id: row.get(1)?,
+        conversation_id: row.get(2)?,
+        kind: row.get(3)?,
+        original_name: row.get(4)?,
+        mime_type: row.get(5)?,
+        rel_path: row.get(6)?,
+        byte_size: row.get(7)?,
+        extracted_text: row.get(8)?,
+        width: row.get(9)?,
+        height: row.get(10)?,
+        created_at: row.get(11)?,
+    })
+}
+
+const REVISION_COLUMNS: &str =
+    "id, agent_id, conversation_id, message_id, summary, ops_json, before_markdown, after_markdown, undone, created_at";
+
+fn map_revision(row: &Row<'_>) -> rusqlite::Result<MemoryRevision> {
+    Ok(MemoryRevision {
+        id: row.get(0)?,
+        agent_id: row.get(1)?,
+        conversation_id: row.get(2)?,
+        message_id: row.get(3)?,
+        summary: row.get(4)?,
+        ops_json: row.get(5)?,
+        before_markdown: row.get(6)?,
+        after_markdown: row.get(7)?,
+        undone: row.get::<_, i64>(8)? != 0,
+        created_at: row.get(9)?,
     })
 }
 
@@ -134,6 +212,40 @@ CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF content ON messages
     DELETE FROM messages_fts WHERE rowid = old.id;
     INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
 END;
+
+CREATE TABLE IF NOT EXISTS message_attachments (
+    id TEXT PRIMARY KEY,
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    original_name TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    byte_size INTEGER NOT NULL,
+    extracted_text TEXT,
+    width INTEGER,
+    height INTEGER,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_attachments_message ON message_attachments(message_id);
+CREATE INDEX IF NOT EXISTS idx_attachments_conversation ON message_attachments(conversation_id);
+
+CREATE TABLE IF NOT EXISTS memory_revisions (
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    summary TEXT NOT NULL,
+    ops_json TEXT NOT NULL,
+    before_markdown TEXT NOT NULL,
+    after_markdown TEXT NOT NULL,
+    undone INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_revisions_conversation ON memory_revisions(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_revisions_agent ON memory_revisions(agent_id, created_at);
 "#;
 
 const CONVERSATION_COLUMNS: &str =
@@ -322,11 +434,27 @@ impl ChatDb {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
         tx.execute(
+            "DELETE FROM message_attachments WHERE conversation_id = ?1",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM memory_revisions WHERE conversation_id = ?1",
+            params![id],
+        )?;
+        tx.execute(
             "DELETE FROM messages WHERE conversation_id = ?1",
             params![id],
         )?;
         let removed = tx.execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
         tx.commit()?;
+        if removed > 0 && safe_component(id) {
+            if let Some(data_dir) = self.path.parent() {
+                let dir = data_dir.join("attachments").join(id);
+                if dir.is_dir() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
         Ok(removed > 0)
     }
 
@@ -337,6 +465,153 @@ impl ChatDb {
              FROM messages WHERE conversation_id = ?1 ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![conversation_id], map_message)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        drop(stmt);
+        let attachments = Self::attachments_for_conversation_with(&conn, conversation_id)?;
+        for message in &mut out {
+            message.attachments = attachments
+                .iter()
+                .filter(|item| item.message_id == message.id)
+                .cloned()
+                .collect();
+        }
+        Ok(out)
+    }
+
+    fn attachments_for_conversation_with(
+        conn: &Connection,
+        conversation_id: &str,
+    ) -> Result<Vec<Attachment>, StorageError> {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ATTACHMENT_COLUMNS} FROM message_attachments
+             WHERE conversation_id = ?1 ORDER BY created_at ASC, id ASC"
+        ))?;
+        let rows = stmt.query_map(params![conversation_id], map_attachment)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn attachments_for_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<Attachment>, StorageError> {
+        let conn = self.conn()?;
+        Self::attachments_for_conversation_with(&conn, conversation_id)
+    }
+
+    pub fn get_attachment(&self, id: &str) -> Result<Option<Attachment>, StorageError> {
+        let conn = self.conn()?;
+        let item = conn
+            .query_row(
+                &format!("SELECT {ATTACHMENT_COLUMNS} FROM message_attachments WHERE id = ?1"),
+                params![id],
+                map_attachment,
+            )
+            .optional()?;
+        Ok(item)
+    }
+
+    pub fn count_attachments(&self, message_id: i64) -> Result<i64, StorageError> {
+        let conn = self.conn()?;
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM message_attachments WHERE message_id = ?1",
+            params![message_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn insert_attachment(&self, item: &Attachment) -> Result<(), StorageError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO message_attachments (id, message_id, conversation_id, kind, original_name, mime_type, rel_path, byte_size, extracted_text, width, height, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                item.id,
+                item.message_id,
+                item.conversation_id,
+                item.kind,
+                item.original_name,
+                item.mime_type,
+                item.rel_path,
+                item.byte_size,
+                item.extracted_text,
+                item.width,
+                item.height,
+                item.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_revision(&self, item: &MemoryRevision) -> Result<(), StorageError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO memory_revisions (id, agent_id, conversation_id, message_id, summary, ops_json, before_markdown, after_markdown, undone, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                item.id,
+                item.agent_id,
+                item.conversation_id,
+                item.message_id,
+                item.summary,
+                item.ops_json,
+                item.before_markdown,
+                item.after_markdown,
+                i64::from(item.undone),
+                item.created_at
+            ],
+        )?;
+        let excess: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM memory_revisions WHERE agent_id = ?1
+                 ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 30",
+            )?;
+            let rows = stmt.query_map(params![item.agent_id], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<String>>>()?
+        };
+        for old in excess {
+            conn.execute("DELETE FROM memory_revisions WHERE id = ?1", params![old])?;
+        }
+        Ok(())
+    }
+
+    pub fn get_revision(&self, id: &str) -> Result<Option<MemoryRevision>, StorageError> {
+        let conn = self.conn()?;
+        let item = conn
+            .query_row(
+                &format!("SELECT {REVISION_COLUMNS} FROM memory_revisions WHERE id = ?1"),
+                params![id],
+                map_revision,
+            )
+            .optional()?;
+        Ok(item)
+    }
+
+    pub fn mark_revision_undone(&self, id: &str) -> Result<(), StorageError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE memory_revisions SET undone = 1 WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn conversation_revisions(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<MemoryRevision>, StorageError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {REVISION_COLUMNS} FROM memory_revisions
+             WHERE conversation_id = ?1 ORDER BY created_at ASC, id ASC"
+        ))?;
+        let rows = stmt.query_map(params![conversation_id], map_revision)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -390,6 +665,7 @@ impl ChatDb {
                 role: "user".to_string(),
                 content: content.to_string(),
                 created_at: now,
+                attachments: Vec::new(),
             },
             conv,
         ))
@@ -431,6 +707,7 @@ impl ChatDb {
                 role: "assistant".to_string(),
                 content: content.to_string(),
                 created_at: now,
+                attachments: Vec::new(),
             },
             conv,
             total_unread,

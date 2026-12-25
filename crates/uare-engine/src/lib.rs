@@ -1,10 +1,11 @@
 pub mod client;
+pub mod memory_extractor;
 pub mod prompt;
 pub mod sanitizer;
 
 pub use client::{
-    stream_chat, ChatMessage, ChatRequest, EngineEvent, ErrorAction, ErrorGraceful, StreamError,
-    StreamOutcome,
+    stream_chat, ChatMessage, ChatRequest, EngineEvent, ErrorAction, ErrorGraceful,
+    MessageAttachment, StreamError, StreamOutcome,
 };
 
 #[derive(Debug, thiserror::Error)]

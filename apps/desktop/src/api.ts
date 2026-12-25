@@ -58,12 +58,70 @@ export interface Conversation {
   unread_count: number;
 }
 
+export interface AttachmentRecord {
+  id: string;
+  message_id: number;
+  conversation_id: string;
+  kind: "image" | "text_file" | "pdf";
+  original_name: string;
+  mime_type: string;
+  rel_path: string;
+  byte_size: number;
+  extracted_text?: string | null;
+  width?: number | null;
+  height?: number | null;
+  created_at: number;
+}
+
+export interface StagedAttachment {
+  id: string;
+  kind: "image" | "text_file" | "pdf";
+  original_name: string;
+  mime_type: string;
+  byte_size: number;
+  extracted_text?: string | null;
+  width?: number | null;
+  height?: number | null;
+  preview_data_url?: string | null;
+}
+
+export interface MemoryRevision {
+  id: string;
+  agent_id: string;
+  conversation_id: string;
+  message_id: number;
+  summary: string;
+  ops_json: string;
+  before_markdown: string;
+  after_markdown: string;
+  undone: boolean;
+  created_at: number;
+}
+
+export interface MemoryUpdatedPayload {
+  conversation_id: string;
+  revision: MemoryRevision;
+}
+
+export interface MemoryState {
+  agent_id: string;
+  markdown: string;
+  about: string[];
+  preference: string[];
+  recent: string[];
+  used_chars: number;
+  limit: number;
+  percent: number;
+  auto_remember: boolean;
+}
+
 export interface Message {
   id: number;
   conversation_id: string;
   role: string;
   content: string;
   created_at: number;
+  attachments: AttachmentRecord[];
 }
 
 export type GenerationPhase = "thinking" | "deep_thinking" | "typing";
@@ -111,17 +169,22 @@ export interface SendAck {
   conversation: Conversation | null;
 }
 
+export type GracefulAction = "retry" | "check_key" | "open_provider_settings";
+
 export interface GracefulError {
   message: string;
-  action: "retry" | "check_key";
+  action: GracefulAction;
+  code?: string | null;
 }
+
+const gracefulActions: GracefulAction[] = ["retry", "check_key", "open_provider_settings"];
 
 export function toGracefulError(err: unknown): GracefulError | null {
   if (err && typeof err === "object" && "message" in err && "action" in err) {
     const candidate = err as Partial<GracefulError>;
     if (
       typeof candidate.message === "string" &&
-      (candidate.action === "retry" || candidate.action === "check_key")
+      gracefulActions.includes(candidate.action as GracefulAction)
     ) {
       return candidate as GracefulError;
     }
@@ -154,8 +217,28 @@ export const api = {
     invoke<boolean>("delete_conversation", { conversationId }),
   searchConversations: (query: string) =>
     invoke<string[]>("search_conversations", { query }),
-  sendMessage: (conversationId: string, text: string) =>
-    invoke<SendAck>("send_message", { conversationId, text }),
+  sendMessage: (conversationId: string, text: string, attachmentIds: string[] = []) =>
+    invoke<SendAck>("send_message", { conversationId, text, attachmentIds }),
+  stageAttachmentFile: (path: string) =>
+    invoke<StagedAttachment>("stage_attachment_file", { path }),
+  stagePastedImage: (dataUrl: string) =>
+    invoke<StagedAttachment>("stage_pasted_image", { dataUrl }),
+  readAttachmentPreview: (attachmentId: string) =>
+    invoke<string>("read_attachment_preview", { attachmentId }),
+  memory: (agentId: string) => invoke<MemoryState>("get_memory", { agentId }),
+  saveMemory: (agentId: string, doc: { about: string[]; preference: string[]; recent: string[] }) =>
+    invoke<MemoryState>("save_memory", {
+      agentId,
+      about: doc.about,
+      preference: doc.preference,
+      recent: doc.recent,
+    }),
+  setAutoRemember: (enabled: boolean) =>
+    invoke<boolean>("set_auto_remember", { enabled }),
+  memoryRevisions: (conversationId: string) =>
+    invoke<MemoryRevision[]>("get_memory_revisions", { conversationId }),
+  undoMemoryRevision: (revisionId: string) =>
+    invoke<MemoryRevision>("undo_memory_revision", { revisionId }),
   retryReply: (conversationId: string) =>
     invoke<SendAck>("retry_reply", { conversationId }),
   stopGeneration: (conversationId: string) =>

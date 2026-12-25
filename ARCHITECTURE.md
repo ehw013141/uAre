@@ -45,7 +45,7 @@ uAre 是一个**本地优先、单窗轻量、可携带**的桌面 AI 伙伴：
 
 ```
 apps/desktop             Tauri 2 + Vue 3 + TypeScript + Tailwind CSS
-  src/                   首次唤醒卡片 / 极简单窗聊天（ChatShell 编排 + SidebarList + MessageStream）
+  src/                   首次唤醒卡片 / 极简单窗聊天（ChatShell 编排 + SidebarList + MessageStream + SettingsDrawer + MemoryDrawer）
   src/composables/       useChatRuntime（全局流事件路由、未读与代次门禁）
   src/utils/             sound（Web Audio 轻提示音）
   src-tauri/             lib.rs 启动与挂载 / runtime.rs 并发任务表与可见性状态机 / tray.rs 托盘、热键、闪烁 / commands.rs IPC 命令
@@ -55,11 +55,14 @@ crates/uare-storage      纯 Rust 能力层
   config.rs              config.toml 强类型读写，拒绝明文密钥
   agents.rs              伙伴资料卡、官方模板列举、按需实例化与切换
   vault.rs               Windows Credential Manager 封装
-  db.rs                  SQLite（WAL）多会话、消息、未读计数与 FTS5 检索
+  db.rs                  SQLite（WAL）多会话、消息、附件索引、记忆修订、未读计数与 FTS5 检索
+  attachments.rs         附件暂存/落盘、图片缩放重编码、文本与 PDF 提取、受控缩略图读取
+  memory.rs              伙伴 MEMORY.md 三分区解析、进程内文件锁、容量守卫、隐私过滤与双层撤销
 crates/uare-engine       纯 Rust 对话能力层（零 UI 依赖）
-  prompt.rs              系统提示词组装与一次性新手引导退场
+  prompt.rs              系统提示词组装、模型元信息与一次性新手引导退场
   sanitizer.rs           双路隐藏思维链流式清洗状态机
-  client.rs              OpenAI 兼容流式 SSE、思考深度降级与中文报错
+  client.rs              OpenAI 兼容流式 SSE、多模态装配、思考深度降级与中文报错
+  memory_extractor.rs    零成本门控与后台记忆抽取器
 templates/default-kit    编译内嵌的官方底模（无隐私、无私人路径）
 ```
 
@@ -76,7 +79,9 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 ├── presets/      官方模板只读镜像（由内嵌模板展开）
 ├── skills/       本地技能目录（预留）
 ├── workspace/    伙伴工作区（预留）
-└── data/chat.db  对话、消息与检索索引（SQLite WAL）
+└── data/
+    ├── chat.db       对话、消息、附件索引与记忆修订（SQLite WAL）
+    └── attachments/  按会话存放的附件文件（_staging/ 为暂存区）
 ```
 
 `config.toml` 契约（`schema_version = 1`）：
@@ -84,6 +89,7 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - `[active]`：`agent_id`、`onboarding_completed`
 - `[provider]`：`preset`、`base_url`、`model`、`reasoning_effort`（`none | low | medium | high`，默认 `low`）
 - `[notifications]`：`sound_enabled`、`flash_enabled`、`toast_enabled`（默认均为 `true`）
+- `[memory]`：`auto_remember`（默认 `true`，缺省兼容旧配置）
 
 反序列化启用 `deny_unknown_fields`；出现 `api_key` 等未知字段即视为配置损坏，拒绝加载。
 
@@ -98,8 +104,8 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 
 - **Phase 1A**：仓库骨架、双底模、路径与配置、凭据隔离、6 个 IPC、两个最小视图。
 - **Phase 1B-1**：多会话 SQLite 存储与 FTS5 检索、`uare-engine` 流式对话、双路隐藏思维链清洗、思考深度映射与 400 自动降级、毫秒打断、大白话报错、630×640 双栏主界面与 420×640 侧栏收折。
-- **Phase 1B-2A（当前）**：结构拆分、多会话后台并发（上限 4）、全局 `uare://stream` 事件路由、`unread_count` 未读角标、托盘常驻与红点、`Alt+Space` 热键、任务栏闪烁与 Web Audio 轻提示音。
-- **Phase 1B-2B**：贴图、文件多模态、记忆抽取与「TA 记住的事」抽屉。
+- **Phase 1B-2A**：结构拆分、多会话后台并发（上限 4）、全局 `uare://stream` 事件路由、`unread_count` 未读角标、托盘常驻与红点、`Alt+Space` 热键、任务栏闪烁与 Web Audio 轻提示音。
+- **Phase 1B-2B（v0.1 收官）**：多模态附件本地存储与预处理、`message_attachments` / `memory_revisions` 表、结构化 `MEMORY.md` 成长记忆与双层撤销、后台记忆抽取与 `uare://memory_updated`、提示词模型元信息、提示音增益调整。
 - **Phase 1B 其余**：Windows Toast 弹窗真实触发。
 - **v0.2+**：记忆、技能、卡片等扩展，均须先过本宪法红线审查。
 
@@ -112,3 +118,4 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 ## 10. 决策记录
 
 - Phase 1B-2A（TASK-UARE-003）：按批准范围接入托盘常驻、任务栏闪烁与单一全局热键 `Alt+Space`（主窗显示/隐藏切换），不构成多窗口工作台；数据库 `conversations` 增加 `unread_count`（幂等迁移默认 0）；关闭按钮改为隐藏到托盘。
+- Phase 1B-2B（TASK-UARE-004）：新增 `message_attachments` 与 `memory_revisions` 表（增量建表兼容旧库）；附件文件落盘 `data/attachments/{conversation_id}/`，Base64 不落库；历史图片仅最近 3 条用户消息发送真实 `image_url`；不引入 PNG 卡片、二维码、本机文件工具、`SKILL.md` 加载器或 MCP。

@@ -1,7 +1,9 @@
 pub mod agents;
+pub mod attachments;
 pub mod bootstrap;
 pub mod config;
 pub mod db;
+pub mod memory;
 pub mod paths;
 pub mod vault;
 
@@ -14,8 +16,8 @@ use serde::Deserialize;
 pub use agents::AgentMeta;
 pub use bootstrap::{bootstrap, BootstrapReport};
 pub use config::{
-    load_config, save_config, update_preferences, ActiveConfig, Config, NotificationsConfig,
-    ProviderConfig, ReasoningEffort,
+    load_config, save_config, update_auto_remember, update_preferences, ActiveConfig, Config,
+    MemoryConfig, NotificationsConfig, ProviderConfig, ReasoningEffort,
 };
 pub use paths::AppPaths;
 

@@ -15,19 +15,27 @@ use crate::sanitizer::{StreamPiece, StreamSanitizer};
 pub enum ErrorAction {
     Retry,
     CheckKey,
+    OpenProviderSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ErrorGraceful {
     pub message: String,
     pub action: ErrorAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
+
+pub const VISION_UNSUPPORTED_CODE: &str = "vision_unsupported";
+pub const VISION_UNSUPPORTED_MESSAGE: &str =
+    "当前选的模型还不会看图片，换一个支持看图的模型就能识别这张截图啦";
 
 impl ErrorGraceful {
     fn network() -> Self {
         Self {
             message: "暂时没连上模型服务器，请检查网络或代理后再试".to_string(),
             action: ErrorAction::Retry,
+            code: None,
         }
     }
 
@@ -35,6 +43,15 @@ impl ErrorGraceful {
         Self {
             message: "模型服务现在有点忙，或账户余额不足，稍等几秒再试".to_string(),
             action: ErrorAction::Retry,
+            code: None,
+        }
+    }
+
+    fn vision_unsupported() -> Self {
+        Self {
+            message: VISION_UNSUPPORTED_MESSAGE.to_string(),
+            action: ErrorAction::OpenProviderSettings,
+            code: Some(VISION_UNSUPPORTED_CODE.to_string()),
         }
     }
 }
@@ -46,10 +63,24 @@ pub enum EngineEvent {
     Delta(String),
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct MessageAttachment {
+    pub kind: String,
+    pub name: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub extracted_text: Option<String>,
+    #[serde(default)]
+    pub image_base64: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    #[serde(default)]
+    pub attachments: Vec<MessageAttachment>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,10 +124,111 @@ fn effort_param(effort: ReasoningEffort) -> Option<&'static str> {
     }
 }
 
+fn build_messages(messages: &[ChatMessage]) -> Vec<Value> {
+    let user_positions: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, msg)| msg.role == "user")
+        .map(|(idx, _)| idx)
+        .collect();
+    let active_from = user_positions.len().saturating_sub(3);
+    let active_users: std::collections::HashSet<usize> =
+        user_positions[active_from..].iter().copied().collect();
+
+    messages
+        .iter()
+        .enumerate()
+        .map(|(idx, msg)| {
+            if msg.attachments.is_empty() || msg.role != "user" {
+                return json!({"role": msg.role, "content": msg.content});
+            }
+            let mut text = msg.content.clone();
+            let mut image_parts: Vec<Value> = Vec::new();
+            for item in &msg.attachments {
+                match item.kind.as_str() {
+                    "image" => {
+                        if active_users.contains(&idx) {
+                            if let Some(b64) = item.image_base64.as_deref() {
+                                let mime = if item.mime_type.is_empty() {
+                                    "image/jpeg"
+                                } else {
+                                    item.mime_type.as_str()
+                                };
+                                image_parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": {"url": format!("data:{mime};base64,{b64}")}
+                                }));
+                                continue;
+                            }
+                        }
+                        if !text.is_empty() {
+                            text.push_str("\n");
+                        }
+                        text.push_str(&format!("[曾发送图片：{}]", item.name));
+                    }
+                    _ => {
+                        if let Some(extracted) = item.extracted_text.as_deref() {
+                            if !extracted.trim().is_empty() {
+                                if !text.is_empty() {
+                                    text.push_str("\n\n");
+                                }
+                                text.push_str(&format!("[附件：{}]\n{}", item.name, extracted));
+                            }
+                        }
+                    }
+                }
+            }
+            if image_parts.is_empty() {
+                json!({"role": msg.role, "content": text})
+            } else {
+                let mut parts = Vec::new();
+                if !text.is_empty() {
+                    parts.push(json!({"type": "text", "text": text}));
+                }
+                parts.extend(image_parts);
+                json!({"role": msg.role, "content": parts})
+            }
+        })
+        .collect()
+}
+
+fn body_has_image_url(body: &Value) -> bool {
+    body.get("messages")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items.iter().any(|message| {
+                message
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .map(|parts| {
+                        parts.iter().any(|part| {
+                            part.get("type").and_then(Value::as_str) == Some("image_url")
+                        })
+                    })
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn vision_rejection(body_text: &str) -> bool {
+    let lower = body_text.to_ascii_lowercase();
+    if lower.contains("image_url")
+        || lower.contains("vision")
+        || lower.contains("multimodal")
+        || lower.contains("does not support image")
+        || lower.contains("expected a string")
+        || lower.contains("invalid type: sequence")
+    {
+        return true;
+    }
+    lower.contains("unknown variant") && lower.contains("image")
+}
+
 fn build_body(req: &ChatRequest, effort: Option<&str>) -> Value {
     let mut body = json!({
         "model": req.model,
-        "messages": req.messages,
+        "messages": build_messages(&req.messages),
         "stream": true,
     });
     if let Some(value) = effort {
@@ -110,23 +242,28 @@ fn status_error(status: StatusCode) -> ErrorGraceful {
         401 | 403 => ErrorGraceful {
             message: "密钥好像不太对或已失效，请检查模型连接".to_string(),
             action: ErrorAction::CheckKey,
+            code: None,
         },
         429 => ErrorGraceful::busy(),
-        400 => ErrorGraceful {
+        400 | 422 => ErrorGraceful {
             message: "模型服务没有接受这次请求，请稍后在设置里检查模型和思考深度后再试".to_string(),
             action: ErrorAction::Retry,
+            code: None,
         },
         404 => ErrorGraceful {
             message: "服务地址或模型名称可能不对，请到设置里核对后再试".to_string(),
             action: ErrorAction::CheckKey,
+            code: None,
         },
         500..=599 => ErrorGraceful {
             message: "模型服务暂时出了点状况，稍等几秒再试".to_string(),
             action: ErrorAction::Retry,
+            code: None,
         },
         _ => ErrorGraceful {
             message: "模型服务暂时没有正常响应，请稍后再试".to_string(),
             action: ErrorAction::Retry,
+            code: None,
         },
     }
 }
@@ -148,6 +285,7 @@ fn map_reqwest_error(err: &reqwest::Error) -> ErrorGraceful {
     ErrorGraceful {
         message: "连接模型服务时出了点问题，请稍后再试".to_string(),
         action: ErrorAction::Retry,
+        code: None,
     }
 }
 
@@ -235,6 +373,7 @@ impl StreamState {
             self.failure = Some(ErrorGraceful {
                 message: "模型服务返回了一个错误，请稍后再试".to_string(),
                 action: ErrorAction::Retry,
+                code: None,
             });
             return true;
         }
@@ -268,6 +407,7 @@ where
 
     let effort = effort_param(req.reasoning_effort);
     let initial_body = build_body(&req, effort);
+    let has_image_url = body_has_image_url(&initial_body);
     let mut response =
         match send_once(&client, &url, &req.api_key, &initial_body, &req.cancel).await? {
             Some(response) => response,
@@ -279,23 +419,41 @@ where
                 })
             }
         };
+    let mut retried_without_effort = false;
 
-    if response.status().as_u16() == 400 && effort.is_some() {
-        let retry_body = build_body(&req, None);
-        response = match send_once(&client, &url, &req.api_key, &retry_body, &req.cancel).await? {
-            Some(response) => response,
-            None => {
-                return Ok(StreamOutcome {
-                    content: String::new(),
-                    saw_thinking: false,
-                    cancelled: true,
-                })
+    loop {
+        let status = response.status();
+        if status.is_success() {
+            break;
+        }
+        let code = status.as_u16();
+        if code == 400 || code == 422 {
+            let body_text = response.text().await.unwrap_or_default();
+            if has_image_url && vision_rejection(&body_text) {
+                return Err(StreamError::from(ErrorGraceful::vision_unsupported()));
             }
-        };
-    }
-
-    if !response.status().is_success() {
-        return Err(StreamError::from(status_error(response.status())));
+            if !retried_without_effort && effort.is_some() {
+                retried_without_effort = true;
+                let retry_body = build_body(&req, None);
+                response =
+                    match send_once(&client, &url, &req.api_key, &retry_body, &req.cancel).await? {
+                        Some(response) => response,
+                        None => {
+                            return Ok(StreamOutcome {
+                                content: String::new(),
+                                saw_thinking: false,
+                                cancelled: true,
+                            })
+                        }
+                    };
+                continue;
+            }
+            if has_image_url && retried_without_effort {
+                return Err(StreamError::from(ErrorGraceful::vision_unsupported()));
+            }
+            return Err(StreamError::from(status_error(status)));
+        }
+        return Err(StreamError::from(status_error(status)));
     }
 
     let mut state = StreamState::new();
@@ -472,6 +630,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: "user".to_string(),
                 content: "你好".to_string(),
+                attachments: Vec::new(),
             }],
             reasoning_effort: effort,
             cancel: CancellationToken::new(),
@@ -619,5 +778,95 @@ mod tests {
                 EngineEvent::Delta("部分正文".to_string())
             ]
         );
+    }
+
+    fn image_message(name: &str, text: &str) -> ChatMessage {
+        ChatMessage {
+            role: "user".to_string(),
+            content: text.to_string(),
+            attachments: vec![MessageAttachment {
+                kind: "image".to_string(),
+                name: name.to_string(),
+                mime_type: "image/png".to_string(),
+                extracted_text: None,
+                image_base64: Some("QUJD".to_string()),
+            }],
+        }
+    }
+
+    #[test]
+    fn assembles_image_url_and_downgrades_images_older_than_two_rounds() {
+        let mut req = request("http://127.0.0.1:1", ReasoningEffort::None);
+        req.messages = vec![
+            image_message("old.png", "第一张"),
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: "看到了".to_string(),
+                attachments: Vec::new(),
+            },
+            image_message("a.png", "第二张"),
+            image_message("b.png", "第三张"),
+            image_message("c.png", "第四张"),
+        ];
+        let body = build_body(&req, None);
+        let messages = body["messages"].as_array().unwrap();
+        assert!(messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("[曾发送图片：old.png]"));
+        for idx in [2, 3, 4] {
+            let parts = messages[idx]["content"].as_array().unwrap();
+            assert_eq!(parts[0]["type"], "text");
+            assert_eq!(parts[1]["type"], "image_url");
+            assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,QUJD");
+        }
+    }
+
+    #[test]
+    fn folds_text_attachment_into_plain_string_content() {
+        let mut req = request("http://127.0.0.1:1", ReasoningEffort::None);
+        req.messages[0].attachments = vec![MessageAttachment {
+            kind: "text_file".to_string(),
+            name: "notes.md".to_string(),
+            mime_type: "text/markdown".to_string(),
+            extracted_text: Some("正文内容".to_string()),
+            image_base64: None,
+        }];
+        let body = build_body(&req, None);
+        let content = body["messages"][0]["content"].as_str().unwrap();
+        assert!(content.contains("你好"));
+        assert!(content.contains("[附件：notes.md]\n正文内容"));
+    }
+
+    #[tokio::test]
+    async fn image_with_effort_400_vision_rejection_maps_without_retry() {
+        let (url, seen) = spawn_mock(|_, _| {
+            plain(
+                400,
+                "{\"error\":{\"message\":\"Invalid request: expected a string, got invalid type: sequence\"}}",
+            )
+        })
+        .await;
+        let mut req = request(&url, ReasoningEffort::High);
+        req.messages[0] = image_message("shot.png", "看这图");
+        let err = stream_chat(req, &mut |_| {}).await.unwrap_err();
+        assert_eq!(err.graceful.code.as_deref(), Some("vision_unsupported"));
+        assert_eq!(err.graceful.action, ErrorAction::OpenProviderSettings);
+        assert_eq!(
+            err.graceful.message,
+            "当前选的模型还不会看图片，换一个支持看图的模型就能识别这张截图啦"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn image_with_effort_retries_then_falls_back_to_vision_unsupported() {
+        let (url, seen) =
+            spawn_mock(|_, _| plain(400, "{\"error\":{\"message\":\"bad request\"}}")).await;
+        let mut req = request(&url, ReasoningEffort::High);
+        req.messages[0] = image_message("shot.png", "看这图");
+        let err = stream_chat(req, &mut |_| {}).await.unwrap_err();
+        assert_eq!(err.graceful.code.as_deref(), Some("vision_unsupported"));
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 }
