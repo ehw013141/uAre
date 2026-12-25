@@ -5,6 +5,7 @@ import {
   errorText,
   type AgentMeta,
   type NotificationsConfig,
+  type PermissionScope,
   type ProviderConfig,
   type ReasoningEffort,
 } from "../api";
@@ -45,8 +46,92 @@ const savingNotify = ref(false);
 const connecting = ref(false);
 const connectError = ref("");
 const connectOk = ref("");
+const scope = ref<PermissionScope>("workspace");
+const workspacePath = ref("");
+const policyLoading = ref(false);
+const scopeSaving = ref(false);
+const confirmOpen = ref(false);
+const confirmChecked = ref(false);
 
 const providerOptions = providerPresets;
+
+async function loadPolicy() {
+  if (!props.activeId) return;
+  policyLoading.value = true;
+  try {
+    const view = await api.getAgentPolicy(props.activeId);
+    scope.value = view.scope;
+    workspacePath.value = view.workspace_path;
+  } catch (err) {
+    emit("toast", errorText(err));
+  } finally {
+    policyLoading.value = false;
+  }
+}
+
+async function applyScope(next: PermissionScope) {
+  scopeSaving.value = true;
+  try {
+    const view = await api.setAgentScope(props.activeId, next);
+    scope.value = view.scope;
+    workspacePath.value = view.workspace_path;
+    emit(
+      "toast",
+      next === "global"
+        ? `「${props.activeName}」现在可以查看电脑上的文件了`
+        : `「${props.activeName}」已回到专属空间`,
+    );
+  } catch (err) {
+    emit("toast", errorText(err));
+  } finally {
+    scopeSaving.value = false;
+  }
+}
+
+function chooseScope(next: PermissionScope) {
+  if (scopeSaving.value || policyLoading.value || next === scope.value) return;
+  if (next === "global") {
+    confirmChecked.value = false;
+    confirmOpen.value = true;
+    return;
+  }
+  void applyScope("workspace");
+}
+
+function cancelGlobal() {
+  confirmOpen.value = false;
+  confirmChecked.value = false;
+}
+
+async function confirmGlobal() {
+  if (!confirmChecked.value || scopeSaving.value) return;
+  cancelGlobal();
+  await applyScope("global");
+}
+
+async function openWorkspace() {
+  try {
+    await api.openAgentWorkspace(props.activeId);
+    emit("toast", "已打开专属空间");
+  } catch (err) {
+    emit("toast", errorText(err));
+  }
+}
+
+watch(
+  () => [props.open, props.activeId],
+  () => {
+    if (props.open) void loadPolicy();
+  },
+  { immediate: true },
+);
+
+watch(
+  () => props.open,
+  (value) => {
+    if (!value) cancelGlobal();
+  },
+);
 
 watch(
   () => props.provider,
@@ -238,6 +323,58 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
       />
 
       <section>
+        <h2 class="mb-2 text-[12px] font-medium text-muted">文件权限</h2>
+        <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
+          <div class="grid grid-cols-2 gap-1 rounded-[var(--radius-sm)] bg-canvas p-1">
+            <button
+              type="button"
+              class="rounded-[var(--radius-sm)] py-1.5 text-[12px] transition-colors"
+              :class="
+                scope === 'workspace'
+                  ? 'bg-white font-medium text-ink shadow-[0_1px_2px_rgba(16,24,40,0.08)]'
+                  : 'text-muted hover:text-ink'
+              "
+              :disabled="scopeSaving || policyLoading"
+              @click="chooseScope('workspace')"
+            >
+              当前空间
+            </button>
+            <button
+              type="button"
+              class="rounded-[var(--radius-sm)] py-1.5 text-[12px] transition-colors"
+              :class="
+                scope === 'global'
+                  ? 'bg-white font-medium text-ink shadow-[0_1px_2px_rgba(16,24,40,0.08)]'
+                  : 'text-muted hover:text-ink'
+              "
+              :disabled="scopeSaving || policyLoading"
+              @click="chooseScope('global')"
+            >
+              全局可见
+            </button>
+          </div>
+          <p class="mt-2 text-[11px] leading-relaxed text-muted">
+            {{
+              scope === "workspace"
+                ? "只能动专属空间里的文件，想看别处先切到「全局可见」。"
+                : "可以读取电脑上的文件，修改或删除前仍会逐次确认。"
+            }}
+          </p>
+          <p v-if="workspacePath" class="mt-1 truncate text-[11px] text-muted" :title="workspacePath">
+            {{ workspacePath }}
+          </p>
+          <button
+            type="button"
+            class="mt-2.5 flex h-8 w-full items-center justify-center rounded-[var(--radius-sm)] border border-line bg-white text-[12px] font-medium text-ink transition-colors hover:bg-canvas"
+            :disabled="policyLoading"
+            @click="openWorkspace"
+          >
+            打开专属空间
+          </button>
+        </div>
+      </section>
+
+      <section>
         <h2 class="mb-2 text-[12px] font-medium text-muted">模型与思考深度</h2>
         <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
           <label class="mb-1 block text-[11px] text-muted" for="drawer-preset">服务商</label>
@@ -379,4 +516,40 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
       </section>
     </div>
   </aside>
+
+  <div
+    v-if="open && confirmOpen"
+    class="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-6"
+    @click.self="cancelGlobal"
+  >
+    <div
+      class="w-[300px] max-w-full rounded-[var(--radius-lg)] bg-white p-4 shadow-[0_12px_32px_rgba(16,24,40,0.18)]"
+    >
+      <h3 class="text-[14px] font-semibold text-ink">开启「全局可见」？</h3>
+      <p class="mt-2 text-[12px] leading-relaxed text-muted">
+        开启后该伙伴可读取电脑上的文件，修改或删除文件前仍会发卡片请你确认。
+      </p>
+      <label class="mt-3 flex items-start gap-2 text-[12px] leading-relaxed text-ink">
+        <input v-model="confirmChecked" type="checkbox" class="mt-0.5 h-3.5 w-3.5 accent-[#18181b]" />
+        <span>我已了解，确认让「{{ activeName }}」查看电脑上的文件</span>
+      </label>
+      <div class="mt-4 flex justify-end gap-2">
+        <button
+          type="button"
+          class="rounded-[var(--radius-sm)] border border-line bg-white px-3 py-1.5 text-[12px] text-ink"
+          @click="cancelGlobal"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          class="rounded-[var(--radius-sm)] bg-accent px-3 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
+          :disabled="!confirmChecked"
+          @click="confirmGlobal"
+        >
+          确认开启
+        </button>
+      </div>
+    </div>
+  </div>
 </template>

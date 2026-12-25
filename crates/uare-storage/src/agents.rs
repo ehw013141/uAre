@@ -93,6 +93,7 @@ pub fn instantiate_preset(data_dir: &Path, agent_id: &str) -> Result<(), Storage
         };
         fs::write(&target, content.data.as_ref())?;
     }
+    crate::workspace::ensure_agent_ready(data_dir, agent_id)?;
     Ok(())
 }
 
@@ -111,6 +112,7 @@ pub fn read_active_agent(data_dir: &Path, agent_id: &str) -> Result<AgentMeta, S
 
 pub fn switch_agent(data_dir: &Path, agent_id: &str) -> Result<AgentMeta, StorageError> {
     instantiate_preset(data_dir, agent_id)?;
+    crate::workspace::ensure_agent_ready(data_dir, agent_id)?;
     let mut cfg = load_config(data_dir)?;
     cfg.active.agent_id = agent_id.to_string();
     save_config(data_dir, &cfg)?;

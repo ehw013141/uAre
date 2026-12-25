@@ -45,7 +45,7 @@ uAre 是一个**本地优先、单窗轻量、可携带**的桌面 AI 伙伴：
 
 ```
 apps/desktop             Tauri 2 + Vue 3 + TypeScript + Tailwind CSS
-  src/                   首次唤醒卡片 / 极简单窗聊天（ChatShell 编排 + SidebarList + MessageStream + SettingsDrawer + MemoryDrawer）
+  src/                   首次唤醒卡片 / 极简单窗聊天（ChatShell 编排 + SidebarList + MessageStream + ToolActivityBar + ApprovalCard + SettingsDrawer + MemoryDrawer）
   src/composables/       useChatRuntime（全局流事件路由、未读与代次门禁）
   src/utils/             sound（Web Audio 轻提示音）
   src-tauri/             lib.rs 启动与挂载 / runtime.rs 并发任务表与可见性状态机 / tray.rs 托盘、热键、闪烁 / commands.rs IPC 命令
@@ -55,13 +55,16 @@ crates/uare-storage      纯 Rust 能力层
   config.rs              config.toml 强类型读写，拒绝明文密钥
   agents.rs              伙伴资料卡、官方模板列举、按需实例化与切换
   vault.rs               Windows Credential Manager 封装
-  db.rs                  SQLite（WAL）多会话、消息、附件索引、记忆修订、未读计数与 FTS5 检索
+  db.rs                  SQLite（WAL）多会话、消息、附件索引、记忆修订、工具调用记录、文件修改台账、未读计数与 FTS5 检索
+  policy.rs              伙伴 policy.toml 权限策略读写、缺省兜底与核心数据自保路径判定
+  workspace.rs           伙伴专属工作区初始化、防重名 slug 与路径规范化/越界校验
   attachments.rs         附件暂存/落盘、图片缩放重编码、文本与 PDF 提取、受控缩略图读取
   memory.rs              伙伴 MEMORY.md 三分区解析、进程内文件锁、容量守卫、隐私过滤与双层撤销
 crates/uare-engine       纯 Rust 对话能力层（零 UI 依赖）
-  prompt.rs              系统提示词组装、模型元信息与一次性新手引导退场
+  prompt.rs              系统提示词组装、权限模式段、模型元信息与一次性新手引导退场
   sanitizer.rs           双路隐藏思维链流式清洗状态机
-  client.rs              OpenAI 兼容流式 SSE、多模态装配、思考深度降级与中文报错
+  client.rs              OpenAI 兼容流式 SSE、tools/tool_calls 多步循环（8 步上限）、不支持时降级、多模态装配、思考深度降级与中文报错
+  tools.rs               受控文件工具（list_dir/read_file/search_text/write_file/delete_file）、路径内存写锁、SHA-256 防覆写、紧凑 Diff 与回收站删除抽象
   memory_extractor.rs    零成本门控与后台记忆抽取器
 templates/default-kit    编译内嵌的官方底模（无隐私、无私人路径）
 ```
@@ -74,11 +77,11 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 <data_dir>/
 ├── config.toml
 ├── agents/
-│   ├── default/  agent.toml  SOUL.md  onboarding.md  MEMORY.md
-│   └── xiaoman/  agent.toml  SOUL.md        （切换时按需实例化）
+│   ├── default/  agent.toml  SOUL.md  onboarding.md  MEMORY.md  policy.toml
+│   └── xiaoman/  agent.toml  SOUL.md  policy.toml      （切换时按需实例化）
 ├── presets/      官方模板只读镜像（由内嵌模板展开）
 ├── skills/       本地技能目录（预留）
-├── workspace/    伙伴工作区（预留）
+├── workspaces/   伙伴专属工作区（{agent_id}/，静默创建；workspace 权限仅限此处）
 └── data/
     ├── chat.db       对话、消息、附件索引与记忆修订（SQLite WAL）
     └── attachments/  按会话存放的附件文件（_staging/ 为暂存区）
@@ -107,6 +110,7 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - **Phase 1B-2A**：结构拆分、多会话后台并发（上限 4）、全局 `uare://stream` 事件路由、`unread_count` 未读角标、托盘常驻与红点、`Alt+Space` 热键、任务栏闪烁与 Web Audio 轻提示音。
 - **Phase 1B-2B（v0.1 收官）**：多模态附件本地存储与预处理、`message_attachments` / `memory_revisions` 表、结构化 `MEMORY.md` 成长记忆与双层撤销、后台记忆抽取与 `uare://memory_updated`、提示词模型元信息、提示音增益调整。
 - **Phase 1B 其余**：Windows Toast 弹窗真实触发。
+- **Phase 2A**：伙伴专属工作区与 `policy.toml` 双层权限闸门、5 项受控文件工具（写锁 + 乐观哈希防覆写 + 回收站删除）、OpenAI 兼容 `tools`/`tool_calls` 多步循环（8 步上限与 400 降级）、协程挂起审批（5 分钟超时/取消联动/后台提醒）、内联审批卡与折叠执行条。
 - **v0.2+**：记忆、技能、卡片等扩展，均须先过本宪法红线审查。
 
 ## 9. 变更纪律
@@ -119,3 +123,4 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 
 - Phase 1B-2A（TASK-UARE-003）：按批准范围接入托盘常驻、任务栏闪烁与单一全局热键 `Alt+Space`（主窗显示/隐藏切换），不构成多窗口工作台；数据库 `conversations` 增加 `unread_count`（幂等迁移默认 0）；关闭按钮改为隐藏到托盘。
 - Phase 1B-2B（TASK-UARE-004）：新增 `message_attachments` 与 `memory_revisions` 表（增量建表兼容旧库）；附件文件落盘 `data/attachments/{conversation_id}/`，Base64 不落库；历史图片仅最近 3 条用户消息发送真实 `image_url`；不引入 PNG 卡片、二维码、本机文件工具、`SKILL.md` 加载器或 MCP。
+- Phase 2A（TASK-UARE-006）：新增 `message_tool_calls` 与 `file_audit_logs` 表（增量建表兼容 v0.1.0）；伙伴 `policy.toml` 默认 `scope = "workspace"`，`global` 下按 `[global_policy]` 决定自动或审批，任何 scope 均硬拒修改/删除 `{data_dir}` 核心数据；流式事件扩展 `tool_started` / `approval_required` / `tool_finished`；审批仅存内存、按会话取消与超时自动拒绝，`allow_session_write` 仅本轮 `write_file` 有效；不引入 `run_shell`、`fetch_url`、`SKILL.md` 加载器、PNG 卡片或 MCP。

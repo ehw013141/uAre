@@ -1,3 +1,6 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -9,6 +12,47 @@ use tokio_util::sync::CancellationToken;
 use uare_storage::ReasoningEffort;
 
 use crate::sanitizer::{StreamPiece, StreamSanitizer};
+use crate::tools::{tool_definitions, MAX_TOOL_STEPS};
+
+const TOOL_RESULT_MAX_CHARS: usize = 12_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolCallRequest {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolExecutionResult {
+    pub tool_name: String,
+    pub target_path: String,
+    pub status: String,
+    pub summary: String,
+    pub detail_text: Option<String>,
+    pub content: String,
+}
+
+pub trait ToolExecutor: Send + Sync {
+    fn execute<'a>(
+        &'a self,
+        call: ToolCallRequest,
+    ) -> Pin<Box<dyn Future<Output = ToolExecutionResult> + Send + 'a>>;
+}
+
+pub struct ToolBridge(pub Arc<dyn ToolExecutor>);
+
+impl Clone for ToolBridge {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl std::fmt::Debug for ToolBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ToolBridge")
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -91,6 +135,7 @@ pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     pub reasoning_effort: ReasoningEffort,
     pub cancel: CancellationToken,
+    pub tools: Option<ToolBridge>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,16 +270,45 @@ fn vision_rejection(body_text: &str) -> bool {
     lower.contains("unknown variant") && lower.contains("image")
 }
 
-fn build_body(req: &ChatRequest, effort: Option<&str>) -> Value {
+fn build_body(req: &ChatRequest, effort: Option<&str>, tools: bool, extra: &[Value]) -> Value {
+    let mut messages = build_messages(&req.messages);
+    messages.extend(extra.iter().cloned());
     let mut body = json!({
         "model": req.model,
-        "messages": build_messages(&req.messages),
+        "messages": messages,
         "stream": true,
     });
     if let Some(value) = effort {
         body["reasoning_effort"] = json!(value);
     }
+    if tools && req.tools.is_some() {
+        body["tools"] = json!(tool_definitions());
+    }
     body
+}
+
+fn tools_rejection(body_text: &str) -> bool {
+    let lower = body_text.to_ascii_lowercase();
+    let mentions_tools = lower.contains("tools")
+        || lower.contains("tool_choice")
+        || lower.contains("function calling")
+        || lower.contains("function_call");
+    let rejects = lower.contains("not support")
+        || lower.contains("unsupported")
+        || lower.contains("unknown")
+        || lower.contains("unrecognized")
+        || lower.contains("invalid")
+        || lower.contains("not allowed");
+    mentions_tools && rejects
+}
+
+fn truncate_tool_content(content: &str) -> String {
+    if content.chars().count() <= TOOL_RESULT_MAX_CHARS {
+        return content.to_string();
+    }
+    let mut out: String = content.chars().take(TOOL_RESULT_MAX_CHARS).collect();
+    out.push_str("\n（内容过长，已截断）");
+    out
 }
 
 fn status_error(status: StatusCode) -> ErrorGraceful {
@@ -315,12 +389,21 @@ async fn send_once(
     }
 }
 
+#[derive(Default, Clone)]
+struct PartialToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
 struct StreamState {
     sanitizer: StreamSanitizer,
     clean: String,
     thinking_emitted: bool,
     typing_emitted: bool,
     failure: Option<ErrorGraceful>,
+    tool_calls: Vec<PartialToolCall>,
+    finish_reason: Option<String>,
 }
 
 impl StreamState {
@@ -331,6 +414,8 @@ impl StreamState {
             thinking_emitted: false,
             typing_emitted: false,
             failure: None,
+            tool_calls: Vec::new(),
+            finish_reason: None,
         }
     }
 
@@ -377,6 +462,12 @@ impl StreamState {
             });
             return true;
         }
+        if let Some(reason) = value
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+        {
+            self.finish_reason = Some(reason.to_string());
+        }
         let Some(delta) = value.pointer("/choices/0/delta") else {
             return false;
         };
@@ -387,6 +478,28 @@ impl StreamState {
         if let Some(content) = delta.get("content").and_then(Value::as_str) {
             let pieces = self.sanitizer.push_content(content);
             self.emit_pieces(pieces, on_event);
+        }
+        if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            for item in calls {
+                let idx = item.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                while self.tool_calls.len() <= idx {
+                    self.tool_calls.push(PartialToolCall::default());
+                }
+                let slot = &mut self.tool_calls[idx];
+                if let Some(id) = item.get("id").and_then(Value::as_str) {
+                    if !id.is_empty() {
+                        slot.id = id.to_string();
+                    }
+                }
+                if let Some(function) = item.get("function") {
+                    if let Some(name) = function.get("name").and_then(Value::as_str) {
+                        slot.name.push_str(name);
+                    }
+                    if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+                        slot.arguments.push_str(arguments);
+                    }
+                }
+            }
         }
         false
     }
@@ -406,122 +519,221 @@ where
         .map_err(|_| StreamError::from(ErrorGraceful::network()))?;
 
     let effort = effort_param(req.reasoning_effort);
-    let initial_body = build_body(&req, effort);
-    let has_image_url = body_has_image_url(&initial_body);
-    let mut response =
-        match send_once(&client, &url, &req.api_key, &initial_body, &req.cancel).await? {
-            Some(response) => response,
-            None => {
-                return Ok(StreamOutcome {
-                    content: String::new(),
-                    saw_thinking: false,
-                    cancelled: true,
-                })
-            }
-        };
-    let mut retried_without_effort = false;
+    let mut effort_active = effort;
+    let mut tools_active = req.tools.is_some();
+    let mut extra: Vec<Value> = Vec::new();
+    let mut steps = 0usize;
+    let mut full_content = String::new();
+    let mut saw_thinking = false;
+
+    let cancelled_outcome = |content: String, saw_thinking: bool| StreamOutcome {
+        content,
+        saw_thinking,
+        cancelled: true,
+    };
 
     loop {
-        let status = response.status();
-        if status.is_success() {
-            break;
-        }
-        let code = status.as_u16();
-        if code == 400 || code == 422 {
-            let body_text = response.text().await.unwrap_or_default();
-            if has_image_url && vision_rejection(&body_text) {
-                return Err(StreamError::from(ErrorGraceful::vision_unsupported()));
+        let body = build_body(&req, effort_active, tools_active, &extra);
+        let has_image_url = body_has_image_url(&body);
+        let mut response = match send_once(&client, &url, &req.api_key, &body, &req.cancel).await? {
+            Some(response) => response,
+            None => return Ok(cancelled_outcome(full_content, saw_thinking)),
+        };
+        let mut retried_without_effort = false;
+
+        loop {
+            let status = response.status();
+            if status.is_success() {
+                break;
             }
-            if !retried_without_effort && effort.is_some() {
-                retried_without_effort = true;
-                let retry_body = build_body(&req, None);
-                response =
-                    match send_once(&client, &url, &req.api_key, &retry_body, &req.cancel).await? {
-                        Some(response) => response,
-                        None => {
-                            return Ok(StreamOutcome {
-                                content: String::new(),
-                                saw_thinking: false,
-                                cancelled: true,
-                            })
-                        }
-                    };
-                continue;
-            }
-            if has_image_url && retried_without_effort {
-                return Err(StreamError::from(ErrorGraceful::vision_unsupported()));
+            let code = status.as_u16();
+            if code == 400 || code == 422 {
+                let body_text = response.text().await.unwrap_or_default();
+                if has_image_url && vision_rejection(&body_text) {
+                    return Err(StreamError::from(ErrorGraceful::vision_unsupported()));
+                }
+                if tools_active && tools_rejection(&body_text) {
+                    tools_active = false;
+                    let retry_body = build_body(&req, effort_active, false, &extra);
+                    response =
+                        match send_once(&client, &url, &req.api_key, &retry_body, &req.cancel)
+                            .await?
+                        {
+                            Some(response) => response,
+                            None => return Ok(cancelled_outcome(full_content, saw_thinking)),
+                        };
+                    continue;
+                }
+                if !retried_without_effort && effort_active.is_some() {
+                    retried_without_effort = true;
+                    effort_active = None;
+                    let retry_body = build_body(&req, None, tools_active, &extra);
+                    response =
+                        match send_once(&client, &url, &req.api_key, &retry_body, &req.cancel)
+                            .await?
+                        {
+                            Some(response) => response,
+                            None => return Ok(cancelled_outcome(full_content, saw_thinking)),
+                        };
+                    continue;
+                }
+                if has_image_url && retried_without_effort {
+                    return Err(StreamError::from(ErrorGraceful::vision_unsupported()));
+                }
+                return Err(StreamError::from(status_error(status)));
             }
             return Err(StreamError::from(status_error(status)));
         }
-        return Err(StreamError::from(status_error(status)));
-    }
 
-    let mut state = StreamState::new();
-    let mut raw: Vec<u8> = Vec::new();
-    let mut stream = response.bytes_stream();
-    let mut cancelled = false;
-    let mut done = false;
+        let mut state = StreamState::new();
+        let mut raw: Vec<u8> = Vec::new();
+        let mut stream = response.bytes_stream();
+        let mut cancelled = false;
+        let mut done = false;
 
-    while !done {
-        let next = tokio::select! {
-            _ = req.cancel.cancelled() => {
-                cancelled = true;
-                break;
-            }
-            item = tokio::time::timeout(Duration::from_secs(90), stream.next()) => item,
-        };
-        let chunk = match next {
-            Err(_) => {
-                return Err(StreamError {
-                    graceful: ErrorGraceful::network(),
-                    partial: state.clean,
-                })
-            }
-            Ok(None) => break,
-            Ok(Some(Err(err))) => {
-                return Err(StreamError {
-                    graceful: map_reqwest_error(&err),
-                    partial: state.clean,
-                })
-            }
-            Ok(Some(Ok(bytes))) => bytes,
-        };
-        raw.extend_from_slice(&chunk);
-        while let Some(pos) = raw.iter().position(|b| *b == b'\n') {
-            let line_bytes: Vec<u8> = raw.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
-            let line = line.trim_end_matches('\r');
-            if let Some(payload) = line.strip_prefix("data:") {
-                if state.handle_data_line(payload.trim_start(), on_event) {
-                    done = true;
+        while !done {
+            let next = tokio::select! {
+                _ = req.cancel.cancelled() => {
+                    cancelled = true;
                     break;
                 }
+                item = tokio::time::timeout(Duration::from_secs(90), stream.next()) => item,
+            };
+            let chunk = match next {
+                Err(_) => {
+                    return Err(StreamError {
+                        graceful: ErrorGraceful::network(),
+                        partial: full_content,
+                    })
+                }
+                Ok(None) => break,
+                Ok(Some(Err(err))) => {
+                    return Err(StreamError {
+                        graceful: map_reqwest_error(&err),
+                        partial: format!("{full_content}{}", state.clean),
+                    })
+                }
+                Ok(Some(Ok(bytes))) => bytes,
+            };
+            raw.extend_from_slice(&chunk);
+            while let Some(pos) = raw.iter().position(|b| *b == b'\n') {
+                let line_bytes: Vec<u8> = raw.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
+                let line = line.trim_end_matches('\r');
+                if let Some(payload) = line.strip_prefix("data:") {
+                    if state.handle_data_line(payload.trim_start(), on_event) {
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            if state.failure.is_some() {
+                break;
             }
         }
-        if state.failure.is_some() {
-            break;
+
+        if let Some(graceful) = state.failure.take() {
+            return Err(StreamError {
+                graceful,
+                partial: format!("{full_content}{}", state.clean),
+            });
         }
-    }
 
-    if let Some(graceful) = state.failure.take() {
-        return Err(StreamError {
-            graceful,
-            partial: state.clean,
-        });
-    }
+        if cancelled {
+            state.sanitizer.abort();
+            full_content.push_str(&state.clean);
+            saw_thinking = saw_thinking || state.thinking_emitted;
+            return Ok(cancelled_outcome(full_content, saw_thinking));
+        }
 
-    if cancelled {
-        state.sanitizer.abort();
-    } else {
         let pieces = state.sanitizer.finish();
         state.emit_pieces(pieces, on_event);
-    }
+        full_content.push_str(&state.clean);
+        saw_thinking = saw_thinking || state.thinking_emitted;
 
-    Ok(StreamOutcome {
-        content: state.clean,
-        saw_thinking: state.thinking_emitted,
-        cancelled,
-    })
+        let mut calls: Vec<ToolCallRequest> = Vec::new();
+        for (idx, partial) in state.tool_calls.iter().enumerate() {
+            if partial.name.is_empty() {
+                continue;
+            }
+            let id = if partial.id.is_empty() {
+                format!("call_{steps}_{idx}")
+            } else {
+                partial.id.clone()
+            };
+            calls.push(ToolCallRequest {
+                id,
+                name: partial.name.clone(),
+                arguments: partial.arguments.clone(),
+            });
+        }
+        let Some(bridge) = req.tools.clone() else {
+            return Ok(StreamOutcome {
+                content: full_content,
+                saw_thinking,
+                cancelled: false,
+            });
+        };
+        if calls.is_empty() {
+            return Ok(StreamOutcome {
+                content: full_content,
+                saw_thinking,
+                cancelled: false,
+            });
+        }
+
+        let assistant_content = if state.clean.is_empty() {
+            Value::Null
+        } else {
+            json!(state.clean)
+        };
+        let tool_calls_json: Vec<Value> = calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": call.arguments}
+                })
+            })
+            .collect();
+        extra.push(json!({
+            "role": "assistant",
+            "content": assistant_content,
+            "tool_calls": tool_calls_json
+        }));
+
+        if steps >= MAX_TOOL_STEPS {
+            for call in &calls {
+                extra.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": "已达到本轮工具调用上限，请直接根据已有结果向用户总结，不要再调用工具。"
+                }));
+            }
+            tools_active = false;
+            continue;
+        }
+        steps += 1;
+
+        for call in &calls {
+            let future = bridge.0.execute(call.clone());
+            let result = tokio::select! {
+                _ = req.cancel.cancelled() => {
+                    return Ok(cancelled_outcome(full_content, saw_thinking));
+                }
+                result = future => result,
+            };
+            extra.push(json!({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": truncate_tool_content(&result.content)
+            }));
+        }
+        if req.cancel.is_cancelled() {
+            return Ok(cancelled_outcome(full_content, saw_thinking));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -634,6 +846,7 @@ mod tests {
             }],
             reasoning_effort: effort,
             cancel: CancellationToken::new(),
+            tools: None,
         }
     }
 
@@ -808,7 +1021,7 @@ mod tests {
             image_message("b.png", "第三张"),
             image_message("c.png", "第四张"),
         ];
-        let body = build_body(&req, None);
+        let body = build_body(&req, None, false, &[]);
         let messages = body["messages"].as_array().unwrap();
         assert!(messages[0]["content"]
             .as_str()
@@ -832,7 +1045,7 @@ mod tests {
             extracted_text: Some("正文内容".to_string()),
             image_base64: None,
         }];
-        let body = build_body(&req, None);
+        let body = build_body(&req, None, false, &[]);
         let content = body["messages"][0]["content"].as_str().unwrap();
         assert!(content.contains("你好"));
         assert!(content.contains("[附件：notes.md]\n正文内容"));
@@ -868,5 +1081,158 @@ mod tests {
         let err = stream_chat(req, &mut |_| {}).await.unwrap_err();
         assert_eq!(err.graceful.code.as_deref(), Some("vision_unsupported"));
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    struct RecordingExecutor {
+        calls: Arc<Mutex<Vec<ToolCallRequest>>>,
+    }
+
+    impl RecordingExecutor {
+        fn new() -> (Arc<Self>, Arc<Mutex<Vec<ToolCallRequest>>>) {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            (
+                Arc::new(Self {
+                    calls: calls.clone(),
+                }),
+                calls,
+            )
+        }
+    }
+
+    impl ToolExecutor for RecordingExecutor {
+        fn execute<'a>(
+            &'a self,
+            call: ToolCallRequest,
+        ) -> Pin<Box<dyn Future<Output = ToolExecutionResult> + Send + 'a>> {
+            self.calls.lock().unwrap().push(call.clone());
+            Box::pin(async move {
+                ToolExecutionResult {
+                    tool_name: call.name.clone(),
+                    target_path: "D:\\workspace\\notes.md".to_string(),
+                    status: "ok".to_string(),
+                    summary: format!("已执行 {}", call.name),
+                    detail_text: None,
+                    content: format!("工具返回：{}", call.name),
+                }
+            })
+        }
+    }
+
+    fn request_with_tools(base_url: &str, executor: Arc<RecordingExecutor>) -> ChatRequest {
+        let mut req = request(base_url, ReasoningEffort::None);
+        req.tools = Some(ToolBridge(executor));
+        req
+    }
+
+    fn tool_call_sse(call_id: &str, name: &str, arg_chunks: &[&str]) -> Vec<u8> {
+        let mut chunks = vec![format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":call_id,"type":"function","function":{"name":name,"arguments":""}}]}}]})
+        )];
+        for chunk in arg_chunks {
+            chunks.push(format!(
+                "data: {}\n\n",
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":chunk}}]}}]})
+            ));
+        }
+        chunks.push(format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})
+        ));
+        chunks.push("data: [DONE]\n\n".to_string());
+        let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+        sse_ok(&refs)
+    }
+
+    #[tokio::test]
+    async fn streams_tool_calls_executes_and_feeds_result_back_for_final_text() {
+        let (url, seen) = spawn_mock(|idx, _body| {
+            if idx == 0 {
+                tool_call_sse("call_abc", "read_file", &["{\"path\":\"no", "tes.md\"}"])
+            } else {
+                sse_ok(&[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"文件里写的是\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
+                    "data: [DONE]\n\n",
+                ])
+            }
+        })
+        .await;
+        let (executor, calls) = RecordingExecutor::new();
+        let mut events = Vec::new();
+        let outcome = stream_chat(request_with_tools(&url, executor), &mut |event| {
+            events.push(event)
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome.content, "文件里写的是你好");
+        assert!(!outcome.cancelled);
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].id, "call_abc");
+        assert_eq!(recorded[0].name, "read_file");
+        assert_eq!(recorded[0].arguments, "{\"path\":\"notes.md\"}");
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].contains("\"tools\""));
+        assert!(bodies[1].contains("\"role\":\"tool\""));
+        assert!(bodies[1].contains("call_abc"));
+        assert!(bodies[1].contains("工具返回：read_file"));
+        assert!(bodies[1].contains("\"tool_calls\""));
+        assert!(events.contains(&EngineEvent::Typing));
+    }
+
+    #[tokio::test]
+    async fn stops_after_eight_tool_steps_and_asks_for_summary() {
+        let (url, seen) = spawn_mock(|_, body| {
+            if body.contains("\"tools\"") {
+                tool_call_sse("call_loop", "list_dir", &["{}"])
+            } else {
+                sse_ok(&[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"达到上限，已整理结果\"}}]}\n\n",
+                    "data: [DONE]\n\n",
+                ])
+            }
+        })
+        .await;
+        let (executor, calls) = RecordingExecutor::new();
+        let outcome = stream_chat(request_with_tools(&url, executor), &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(outcome.content, "达到上限，已整理结果");
+        assert_eq!(calls.lock().unwrap().len(), 8);
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 10);
+        assert!(bodies[8].contains("\"tools\""));
+        assert!(bodies[9].contains("已达到本轮工具调用上限"));
+        assert!(!bodies[9].contains("\"tools\""));
+    }
+
+    #[tokio::test]
+    async fn downgrades_to_plain_chat_when_provider_rejects_tools_with_400() {
+        let (url, seen) = spawn_mock(|_, body| {
+            if body.contains("\"tools\"") {
+                plain(
+                    400,
+                    "{\"error\":{\"message\":\"tools is not supported by this model\"}}",
+                )
+            } else {
+                sse_ok(&[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"纯对话也能聊\"}}]}\n\n",
+                    "data: [DONE]\n\n",
+                ])
+            }
+        })
+        .await;
+        let (executor, calls) = RecordingExecutor::new();
+        let outcome = stream_chat(request_with_tools(&url, executor), &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(outcome.content, "纯对话也能聊");
+        assert_eq!(calls.lock().unwrap().len(), 0);
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].contains("\"tools\""));
+        assert!(!bodies[1].contains("\"tools\""));
     }
 }

@@ -1,20 +1,24 @@
 <script setup lang="ts">
 import { nextTick, reactive, ref, watch } from "vue";
-import { api, type AgentMeta, type AttachmentRecord, type GenerationPhase, type MemoryRevision } from "../api";
+import { api, type AgentMeta, type AttachmentRecord, type ApprovalDecision, type GenerationPhase, type MemoryRevision, type PendingApproval } from "../api";
 import { avatarColor, phaseText, type Bubble } from "../composables/useChatRuntime";
 import { renderMarkdown } from "../markdown";
+import ToolActivityBar from "./ToolActivityBar.vue";
+import ApprovalCard from "./ApprovalCard.vue";
 
 const props = defineProps<{
   messages: Bubble[];
   agent: AgentMeta;
   phase: GenerationPhase | null;
   conversationId: string;
+  approvals: PendingApproval[];
   revisionFor: (messageId?: number) => MemoryRevision | null;
 }>();
 
 const emit = defineEmits<{
   toast: [text: string];
   undo: [revision: MemoryRevision];
+  "resolve-approval": [approvalId: string, decision: ApprovalDecision];
 }>();
 
 const scrollRef = ref<HTMLElement | null>(null);
@@ -75,6 +79,13 @@ watch(
   { deep: true, immediate: true },
 );
 
+watch(
+  () => props.approvals.length,
+  () => {
+    void scrollToBottom();
+  },
+);
+
 async function onContentClick(event: MouseEvent) {
   const target = event.target as HTMLElement | null;
   const button = target?.closest(".code-copy") as HTMLButtonElement | null;
@@ -105,18 +116,18 @@ defineExpose({ scrollToBottom });
 <template>
   <main
     ref="scrollRef"
-    class="flex-1 space-y-3 overflow-y-auto px-4 py-4"
+    class="min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-4 space-y-3"
     @scroll="onScroll"
     @click="onContentClick"
   >
     <div
       v-for="message in messages"
       :key="message.key"
-      class="flex flex-col gap-1"
+      class="flex min-w-0 max-w-full flex-col gap-1"
       :class="message.role === 'user' ? 'items-end' : 'items-start'"
     >
       <div
-        class="flex w-full items-start gap-2.5"
+        class="flex w-full min-w-0 max-w-full items-start gap-2.5"
         :class="message.role === 'user' ? 'justify-end' : 'justify-start'"
       >
         <template v-if="message.role === 'assistant'">
@@ -126,23 +137,26 @@ defineExpose({ scrollToBottom });
           >
             {{ agent.name.slice(0, 1) }}
           </span>
-          <div
-            class="max-w-[78%] rounded-[var(--radius-md)] rounded-tl-[4px] border border-line bg-white px-3.5 py-2.5 text-[14px] leading-relaxed text-ink"
-          >
-            <div v-if="message.content" class="md-body" v-html="renderMarkdown(message.content)"></div>
-            <div v-else-if="message.streaming" class="flex items-center gap-2 text-[12px] text-muted">
-              <span class="flex gap-1">
-                <span class="thinking-dot"></span>
-                <span class="thinking-dot" style="animation-delay: 0.15s"></span>
-                <span class="thinking-dot" style="animation-delay: 0.3s"></span>
-              </span>
-              {{ livePlaceholder() }}
+          <div class="flex min-w-0 max-w-[78%] flex-col items-start gap-1">
+            <ToolActivityBar v-if="message.tools && message.tools.length > 0" :tools="message.tools" />
+            <div
+              class="min-w-0 max-w-full rounded-[var(--radius-md)] rounded-tl-[4px] border border-line bg-white px-3.5 py-2.5 text-[14px] leading-relaxed text-ink"
+            >
+              <div v-if="message.content" class="md-body" v-html="renderMarkdown(message.content)"></div>
+              <div v-else-if="message.streaming" class="flex items-center gap-2 text-[12px] text-muted">
+                <span class="flex gap-1">
+                  <span class="thinking-dot"></span>
+                  <span class="thinking-dot" style="animation-delay: 0.15s"></span>
+                  <span class="thinking-dot" style="animation-delay: 0.3s"></span>
+                </span>
+                {{ livePlaceholder() }}
+              </div>
             </div>
           </div>
         </template>
         <div
           v-else
-          class="flex max-w-[78%] flex-col items-end gap-1.5 rounded-[var(--radius-md)] rounded-tr-[4px] bg-accent px-3.5 py-2.5 text-[14px] leading-relaxed whitespace-pre-wrap text-white"
+          class="flex min-w-0 max-w-[78%] flex-col items-end gap-1.5 rounded-[var(--radius-md)] rounded-tr-[4px] bg-accent px-3.5 py-2.5 text-[14px] leading-relaxed whitespace-pre-wrap text-white"
         >
           <div v-if="(message.attachments ?? []).some((item) => item.kind === 'image')" class="flex flex-wrap justify-end gap-1.5">
             <template v-for="item in message.attachments ?? []" :key="item.id">
@@ -180,6 +194,16 @@ defineExpose({ scrollToBottom });
           撤销
         </button>
       </div>
+    </div>
+
+    <div v-if="approvals.length > 0" class="mt-3 flex min-w-0 max-w-full flex-col gap-2">
+      <ApprovalCard
+        v-for="approval in approvals"
+        :key="approval.approval_id"
+        :approval="approval"
+        :agent-name="agent.name"
+        @resolve="(decision) => emit('resolve-approval', approval.approval_id, decision)"
+      />
     </div>
 
     <div

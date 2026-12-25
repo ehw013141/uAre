@@ -5,7 +5,9 @@ pub mod config;
 pub mod db;
 pub mod memory;
 pub mod paths;
+pub mod policy;
 pub mod vault;
+pub mod workspace;
 
 use std::path::Path;
 use std::time::Duration;
@@ -44,6 +46,8 @@ pub enum StorageError {
     Provider(String),
     #[error("{0}")]
     Database(String),
+    #[error("{0}")]
+    PathDenied(String),
 }
 
 impl From<rusqlite::Error> for StorageError {

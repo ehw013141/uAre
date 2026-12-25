@@ -66,6 +66,31 @@ pub struct MemoryRevision {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageToolCall {
+    pub id: String,
+    pub conversation_id: String,
+    pub message_id: Option<i64>,
+    pub tool_name: String,
+    pub target_path: String,
+    pub status: String,
+    pub summary: String,
+    pub detail_text: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileAuditLog {
+    pub id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub conversation_id: String,
+    pub file_path: String,
+    pub action: String,
+    pub diff_summary: String,
+    pub created_at: i64,
+}
+
 #[derive(Clone)]
 pub struct ChatDb {
     inner: Arc<Mutex<Connection>>,
@@ -273,6 +298,39 @@ fn map_revision(row: &Row<'_>) -> rusqlite::Result<MemoryRevision> {
     })
 }
 
+const TOOL_CALL_COLUMNS: &str =
+    "id, conversation_id, message_id, tool_name, target_path, status, summary, detail_text, created_at";
+
+fn map_tool_call(row: &Row<'_>) -> rusqlite::Result<MessageToolCall> {
+    Ok(MessageToolCall {
+        id: row.get(0)?,
+        conversation_id: row.get(1)?,
+        message_id: row.get(2)?,
+        tool_name: row.get(3)?,
+        target_path: row.get(4)?,
+        status: row.get(5)?,
+        summary: row.get(6)?,
+        detail_text: row.get(7)?,
+        created_at: row.get(8)?,
+    })
+}
+
+const AUDIT_COLUMNS: &str =
+    "id, agent_id, agent_name, conversation_id, file_path, action, diff_summary, created_at";
+
+fn map_file_audit(row: &Row<'_>) -> rusqlite::Result<FileAuditLog> {
+    Ok(FileAuditLog {
+        id: row.get(0)?,
+        agent_id: row.get(1)?,
+        agent_name: row.get(2)?,
+        conversation_id: row.get(3)?,
+        file_path: row.get(4)?,
+        action: row.get(5)?,
+        diff_summary: row.get(6)?,
+        created_at: row.get(7)?,
+    })
+}
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
@@ -344,6 +402,34 @@ CREATE TABLE IF NOT EXISTS memory_revisions (
 
 CREATE INDEX IF NOT EXISTS idx_revisions_conversation ON memory_revisions(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_revisions_agent ON memory_revisions(agent_id, created_at);
+
+CREATE TABLE IF NOT EXISTS message_tool_calls (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+    tool_name TEXT NOT NULL,
+    target_path TEXT NOT NULL,
+    status TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    detail_text TEXT,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tool_calls_conversation ON message_tool_calls(conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_message ON message_tool_calls(message_id);
+
+CREATE TABLE IF NOT EXISTS file_audit_logs (
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    agent_name TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    action TEXT NOT NULL,
+    diff_summary TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_file_audit_path ON file_audit_logs(file_path, created_at);
 "#;
 
 const CONVERSATION_COLUMNS: &str =
@@ -537,6 +623,10 @@ impl ChatDb {
         )?;
         tx.execute(
             "DELETE FROM memory_revisions WHERE conversation_id = ?1",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM message_tool_calls WHERE conversation_id = ?1",
             params![id],
         )?;
         tx.execute(
@@ -917,6 +1007,145 @@ impl ChatDb {
         }
         Ok(out)
     }
+
+    pub fn add_tool_call(
+        &self,
+        conversation_id: &str,
+        tool_name: &str,
+        target_path: &str,
+        status: &str,
+        summary: &str,
+        detail_text: Option<&str>,
+    ) -> Result<MessageToolCall, StorageError> {
+        let conn = self.conn()?;
+        Self::require_conversation(&conn, conversation_id)?;
+        let call = MessageToolCall {
+            id: uuid::Uuid::new_v4().to_string(),
+            conversation_id: conversation_id.to_string(),
+            message_id: None,
+            tool_name: tool_name.to_string(),
+            target_path: target_path.to_string(),
+            status: status.to_string(),
+            summary: summary.to_string(),
+            detail_text: detail_text.map(|text| text.to_string()),
+            created_at: now_ms(),
+        };
+        conn.execute(
+            "INSERT INTO message_tool_calls
+             (id, conversation_id, message_id, tool_name, target_path, status, summary, detail_text, created_at)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                call.id,
+                call.conversation_id,
+                call.tool_name,
+                call.target_path,
+                call.status,
+                call.summary,
+                call.detail_text,
+                call.created_at
+            ],
+        )?;
+        Ok(call)
+    }
+
+    pub fn update_tool_call(
+        &self,
+        id: &str,
+        status: &str,
+        summary: &str,
+        detail_text: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE message_tool_calls SET status = ?1, summary = ?2, detail_text = ?3 WHERE id = ?4",
+            params![status, summary, detail_text, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn attach_tool_calls_to_message(
+        &self,
+        conversation_id: &str,
+        message_id: i64,
+    ) -> Result<usize, StorageError> {
+        let conn = self.conn()?;
+        let changed = conn.execute(
+            "UPDATE message_tool_calls SET message_id = ?1 WHERE conversation_id = ?2 AND message_id IS NULL",
+            params![message_id, conversation_id],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn tool_calls(&self, conversation_id: &str) -> Result<Vec<MessageToolCall>, StorageError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TOOL_CALL_COLUMNS} FROM message_tool_calls
+             WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC"
+        ))?;
+        let rows = stmt.query_map(params![conversation_id], map_tool_call)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn record_file_audit(
+        &self,
+        agent_id: &str,
+        agent_name: &str,
+        conversation_id: &str,
+        file_path: &str,
+        action: &str,
+        diff_summary: &str,
+    ) -> Result<FileAuditLog, StorageError> {
+        let conn = self.conn()?;
+        let log = FileAuditLog {
+            id: uuid::Uuid::new_v4().to_string(),
+            agent_id: agent_id.to_string(),
+            agent_name: agent_name.to_string(),
+            conversation_id: conversation_id.to_string(),
+            file_path: file_path.to_string(),
+            action: action.to_string(),
+            diff_summary: diff_summary.to_string(),
+            created_at: now_ms(),
+        };
+        conn.execute(
+            "INSERT INTO file_audit_logs
+             (id, agent_id, agent_name, conversation_id, file_path, action, diff_summary, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                log.id,
+                log.agent_id,
+                log.agent_name,
+                log.conversation_id,
+                log.file_path,
+                log.action,
+                log.diff_summary,
+                log.created_at
+            ],
+        )?;
+        Ok(log)
+    }
+
+    pub fn find_recent_other_agent_edit(
+        &self,
+        file_path: &str,
+        current_agent_id: &str,
+        within_secs: i64,
+    ) -> Result<Option<FileAuditLog>, StorageError> {
+        let conn = self.conn()?;
+        let since = now_ms() - within_secs.max(0) * 1000;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {AUDIT_COLUMNS} FROM file_audit_logs
+             WHERE file_path = ?1 AND agent_id != ?2 AND created_at >= ?3
+             ORDER BY created_at DESC, rowid DESC LIMIT 1"
+        ))?;
+        let mut rows =
+            stmt.query_map(params![file_path, current_agent_id, since], map_file_audit)?;
+        let found = rows.next().transpose()?;
+        Ok(found)
+    }
 }
 
 #[cfg(test)]
@@ -1273,6 +1502,91 @@ mod tests {
         assert_eq!(db.total_unread_count().unwrap(), 1);
         assert!(db.get_conversation(&b.id).unwrap().is_none());
         assert_eq!(db.get_conversation(&a.id).unwrap().unwrap().unread_count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_calls_attach_to_message_and_cascade_on_conversation_delete() {
+        let dir = temp_dir("tool-calls");
+        let db = ChatDb::open(&dir).unwrap();
+        let conv = db.create_conversation("xiaoman", "小满", "你好").unwrap();
+        let row = db
+            .add_tool_call(
+                &conv.id,
+                "read_file",
+                r"workspaces\xiaoman\notes.md",
+                "running",
+                "正在查看",
+                None,
+            )
+            .unwrap();
+        assert_eq!(row.message_id, None);
+        db.update_tool_call(&row.id, "ok", "已查看 notes.md", Some("第一行"))
+            .unwrap();
+        let (message, _, _) = db.add_assistant_message(&conv.id, "看过了", false).unwrap();
+        let attached = db
+            .attach_tool_calls_to_message(&conv.id, message.id)
+            .unwrap();
+        assert_eq!(attached, 1);
+        let calls = db.tool_calls(&conv.id).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].message_id, Some(message.id));
+        assert_eq!(calls[0].status, "ok");
+        assert_eq!(calls[0].detail_text.as_deref(), Some("第一行"));
+
+        assert!(db.delete_conversation(&conv.id).unwrap());
+        assert!(db.tool_calls(&conv.id).unwrap().is_empty());
+        let conn = db.conn().unwrap();
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM message_tool_calls", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(left, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_audit_logs_warn_about_other_agent_within_24_hours() {
+        let dir = temp_dir("audit");
+        let db = ChatDb::open(&dir).unwrap();
+        let path = r"d:\notes\todo.md";
+        db.record_file_audit("xiaoman", "小满", "conv-a", path, "write", "+1 -1")
+            .unwrap();
+        let hit = db
+            .find_recent_other_agent_edit(path, "default", 86400)
+            .unwrap()
+            .expect("other agent edit should be found");
+        assert_eq!(hit.agent_name, "小满");
+        assert!(db
+            .find_recent_other_agent_edit(path, "xiaoman", 86400)
+            .unwrap()
+            .is_none());
+        assert!(db
+            .find_recent_other_agent_edit(r"d:\notes\other.md", "default", 86400)
+            .unwrap()
+            .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_audit_ignores_edits_older_than_window() {
+        let dir = temp_dir("audit-old");
+        let db = ChatDb::open(&dir).unwrap();
+        let path = r"d:\notes\todo.md";
+        db.record_file_audit("xiaoman", "小满", "conv-a", path, "write", "+1")
+            .unwrap();
+        let conn = db.conn().unwrap();
+        conn.execute(
+            "UPDATE file_audit_logs SET created_at = created_at - 90000000",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        assert!(db
+            .find_recent_other_agent_edit(path, "default", 86400)
+            .unwrap()
+            .is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

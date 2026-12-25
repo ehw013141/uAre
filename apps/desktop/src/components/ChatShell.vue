@@ -8,6 +8,7 @@ import {
   api,
   errorText,
   type AgentMeta,
+  type ApprovalDecision,
   type MemoryRevision,
   type NotificationsConfig,
   type ProviderConfig,
@@ -37,6 +38,7 @@ const {
   failures,
   activeRuntime,
   activeFailure,
+  activeApprovals,
   streaming,
   hasOtherUnread,
   revisionForMessage,
@@ -85,6 +87,10 @@ function openProviderFromBanner() {
 
 function onUndoRevision(revision: MemoryRevision) {
   void undoRevision(revision);
+}
+
+function onResolveApproval(approvalId: string, decision: ApprovalDecision) {
+  void runtime.resolveApproval(activeId.value, approvalId, decision);
 }
 
 async function toggleSidebar() {
@@ -212,8 +218,10 @@ onUnmounted(() => {
         :agent="currentAgent"
         :phase="activeRuntime?.phase ?? null"
         :conversation-id="activeId"
+        :approvals="activeApprovals"
         :revision-for="revisionFor"
         @undo="onUndoRevision"
+        @resolve-approval="onResolveApproval"
         @toast="emit('toast', $event)"
       />
 

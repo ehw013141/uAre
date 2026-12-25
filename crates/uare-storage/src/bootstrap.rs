@@ -17,7 +17,13 @@ pub struct BootstrapReport {
 
 pub fn bootstrap(data_dir: &Path) -> Result<BootstrapReport, StorageError> {
     fs::create_dir_all(data_dir)?;
-    for dir in [SKILLS_DIR, WORKSPACE_DIR, "agents", "presets"] {
+    for dir in [
+        SKILLS_DIR,
+        WORKSPACE_DIR,
+        "agents",
+        "presets",
+        crate::workspace::WORKSPACES_DIR,
+    ] {
         fs::create_dir_all(data_dir.join(dir))?;
     }
 
@@ -41,6 +47,19 @@ pub fn bootstrap(data_dir: &Path) -> Result<BootstrapReport, StorageError> {
         };
         fs::write(&target, content.data.as_ref())?;
         report.created.push(rel.to_string());
+    }
+
+    crate::workspace::ensure_workspace(data_dir, "default")?;
+    if let Ok(entries) = fs::read_dir(data_dir.join("agents")) {
+        for entry in entries.flatten() {
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if crate::workspace::safe_agent_id(&name) {
+                crate::workspace::ensure_agent_ready(data_dir, &name)?;
+            }
+        }
     }
 
     Ok(report)

@@ -134,10 +134,58 @@ export interface Message {
 
 export type GenerationPhase = "thinking" | "deep_thinking" | "typing";
 
+export type PermissionScope = "workspace" | "global";
+
+export type ApprovalDecision = "allow_once" | "allow_session_write" | "deny";
+
+export interface ToolEventPayload {
+  call_id: string;
+  approval_id?: string | null;
+  tool_name: string;
+  target_path: string;
+  status: string;
+  summary: string;
+  detail_text?: string | null;
+  diff_preview?: string | null;
+  warning?: string | null;
+}
+
+export interface ToolCallRecord {
+  id: string;
+  conversation_id: string;
+  message_id?: number | null;
+  tool_name: string;
+  target_path: string;
+  status: string;
+  summary: string;
+  detail_text?: string | null;
+  created_at: number;
+}
+
+export interface PendingApproval {
+  approval_id: string;
+  conversation_id: string;
+  generation_id: number;
+  tool_name: string;
+  target_path: string;
+  summary: string;
+  diff_preview?: string | null;
+  warning?: string | null;
+  created_at_ms: number;
+}
+
+export interface AgentPolicyView {
+  scope: PermissionScope;
+  workspace_path: string;
+}
+
 export type StreamEventKind =
   | "started"
   | "phase_changed"
   | "delta"
+  | "tool_started"
+  | "approval_required"
+  | "tool_finished"
   | "completed"
   | "aborted"
   | "failed";
@@ -156,6 +204,7 @@ export interface StreamPayload {
   total_unread?: number;
   error?: GracefulError;
   partial?: string;
+  tool?: ToolEventPayload;
 }
 
 export interface UnreadClearedPayload {
@@ -259,6 +308,15 @@ export const api = {
     invoke<number>("set_viewing_conversation", { conversationId }),
   runtimeSnapshots: () => invoke<RuntimeSnapshot[]>("get_runtime_snapshots"),
   hideToTray: () => invoke<void>("hide_to_tray"),
+  getToolCalls: (conversationId: string) =>
+    invoke<ToolCallRecord[]>("get_tool_calls", { conversationId }),
+  resolveToolApproval: (approvalId: string, decision: ApprovalDecision) =>
+    invoke<boolean>("resolve_tool_approval", { approvalId, decision }),
+  getPendingApprovals: () => invoke<PendingApproval[]>("get_pending_approvals"),
+  getAgentPolicy: (agentId: string) => invoke<AgentPolicyView>("get_agent_policy", { agentId }),
+  setAgentScope: (agentId: string, scope: PermissionScope) =>
+    invoke<AgentPolicyView>("set_agent_scope", { agentId, scope }),
+  openAgentWorkspace: (agentId: string) => invoke<string>("open_agent_workspace", { agentId }),
 };
 
 export function errorText(err: unknown): string {

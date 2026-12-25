@@ -23,6 +23,23 @@ fn read_optional(path: &Path) -> String {
         .to_string()
 }
 
+fn permission_section(data_dir: &Path, agent_id: &str) -> String {
+    let policy = uare_storage::policy::load_policy(data_dir, agent_id)
+        .unwrap_or_else(|_| uare_storage::policy::AgentPolicy::default());
+    let workspace = uare_storage::workspace::workspace_dir(data_dir, agent_id);
+    let resolved = fs::canonicalize(&workspace).unwrap_or(workspace);
+    let workspace_text = uare_storage::workspace::display_path(&resolved);
+    let mode_text = match policy.scope {
+        uare_storage::policy::PermissionScope::Workspace => {
+            "仅限专属空间（只能查看和修改这个文件夹里的内容）"
+        }
+        uare_storage::policy::PermissionScope::Global => {
+            "全局可见（可以查看电脑上的文件，修改或删除前会请用户确认）"
+        }
+    };
+    format!("# 文件权限\n\n当前权限模式：{mode_text}\n专属工作区：{workspace_text}")
+}
+
 pub fn build_system_prompt(
     data_dir: &Path,
     agent_id: &str,
@@ -67,6 +84,7 @@ pub fn build_system_prompt(
         model.trim()
     };
     sections.push(format!("当前运行在 uAre 桌面端，底层模型为：{model_name}"));
+    sections.push(permission_section(data_dir, agent_id));
 
     Ok(sections.join("\n\n---\n\n"))
 }
@@ -157,8 +175,26 @@ mod tests {
     fn system_prompt_ends_with_current_model_metadata() {
         let dir = temp_dir("model");
         let prompt = build_system_prompt(&dir, "default", true, 5, "deepseek-chat").unwrap();
-        assert!(prompt.ends_with("当前运行在 uAre 桌面端，底层模型为：deepseek-chat"));
+        assert!(prompt.contains("当前运行在 uAre 桌面端，底层模型为：deepseek-chat"));
         assert!(prompt.contains("deepseek-chat"));
+        assert!(prompt.contains("# 文件权限"));
+        assert!(prompt.contains("当前权限模式：仅限专属空间"));
+        assert!(prompt.contains("专属工作区："));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_section_reflects_global_scope() {
+        let dir = temp_dir("scope");
+        uare_storage::policy::set_policy_scope(
+            &dir,
+            "default",
+            uare_storage::policy::PermissionScope::Global,
+        )
+        .unwrap();
+        let prompt = build_system_prompt(&dir, "default", true, 5, "deepseek-chat").unwrap();
+        assert!(prompt.contains("当前权限模式：全局可见"));
+        assert!(prompt.ends_with("专属工作区：") || prompt.contains("专属工作区："));
         let _ = fs::remove_dir_all(&dir);
     }
 }

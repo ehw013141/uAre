@@ -1,14 +1,18 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
-use uare_engine::ErrorGraceful;
+use uare_engine::tools::PathLocks;
+use uare_engine::{ApprovalDecision, ErrorGraceful};
 use uare_storage::db::ChatDb;
 
 pub const DEFAULT_MAX_CONCURRENT: usize = 4;
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
+pub const SESSION_WRITE_TOOL: &str = "write_file";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -271,9 +275,29 @@ pub enum StreamEventKind {
     Started,
     PhaseChanged,
     Delta,
+    ToolStarted,
+    ApprovalRequired,
+    ToolFinished,
     Completed,
     Aborted,
     Failed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolEvent {
+    pub call_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+    pub tool_name: String,
+    pub target_path: String,
+    pub status: String,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -301,6 +325,8 @@ pub struct StreamEvent {
     pub error: Option<ErrorGraceful>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partial: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<ToolEvent>,
 }
 
 impl StreamEvent {
@@ -319,6 +345,36 @@ impl StreamEvent {
             total_unread: None,
             error: None,
             partial: None,
+            tool: None,
+        }
+    }
+
+    pub fn tool_started(conversation_id: &str, generation_id: u64, tool: ToolEvent) -> Self {
+        Self {
+            tool: Some(tool),
+            ..Self::base(StreamEventKind::ToolStarted, conversation_id, generation_id)
+        }
+    }
+
+    pub fn approval_required(conversation_id: &str, generation_id: u64, tool: ToolEvent) -> Self {
+        Self {
+            tool: Some(tool),
+            ..Self::base(
+                StreamEventKind::ApprovalRequired,
+                conversation_id,
+                generation_id,
+            )
+        }
+    }
+
+    pub fn tool_finished(conversation_id: &str, generation_id: u64, tool: ToolEvent) -> Self {
+        Self {
+            tool: Some(tool),
+            ..Self::base(
+                StreamEventKind::ToolFinished,
+                conversation_id,
+                generation_id,
+            )
         }
     }
 
@@ -411,6 +467,141 @@ pub struct AppState {
     pub db: ChatDb,
     pub registry: Arc<GenerationRegistry>,
     pub presence: Arc<Mutex<UiPresenceState>>,
+    pub approvals: Arc<ApprovalRegistry>,
+    pub path_locks: Arc<PathLocks>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingApprovalView {
+    pub approval_id: String,
+    pub conversation_id: String,
+    pub generation_id: u64,
+    pub tool_name: String,
+    pub target_path: String,
+    pub summary: String,
+    pub diff_preview: Option<String>,
+    pub warning: Option<String>,
+    pub created_at_ms: i64,
+}
+
+struct PendingApproval {
+    view: PendingApprovalView,
+    sender: oneshot::Sender<ApprovalDecision>,
+}
+
+#[derive(Default)]
+pub struct ApprovalRegistry {
+    next_id: AtomicU64,
+    pending: Mutex<HashMap<String, PendingApproval>>,
+}
+
+pub fn normalize_decision(tool_name: &str, decision: ApprovalDecision) -> ApprovalDecision {
+    if decision == ApprovalDecision::AllowSessionWrite && tool_name != SESSION_WRITE_TOOL {
+        return ApprovalDecision::AllowOnce;
+    }
+    decision
+}
+
+fn approval_summary(tool_name: &str, target_path: &str) -> String {
+    match tool_name {
+        "write_file" => format!("想修改 {target_path}"),
+        "delete_file" => format!("想删除 {target_path}"),
+        _ => format!("想访问 {target_path}"),
+    }
+}
+
+impl ApprovalRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, PendingApproval>> {
+        self.pending.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    pub fn register(
+        &self,
+        conversation_id: &str,
+        generation_id: u64,
+        tool_name: &str,
+        target_path: &str,
+        diff_preview: Option<String>,
+        warning: Option<String>,
+    ) -> (PendingApprovalView, oneshot::Receiver<ApprovalDecision>) {
+        let approval_id = format!("ap-{}", self.next_id.fetch_add(1, Ordering::SeqCst) + 1);
+        let view = PendingApprovalView {
+            approval_id: approval_id.clone(),
+            conversation_id: conversation_id.to_string(),
+            generation_id,
+            tool_name: tool_name.to_string(),
+            target_path: target_path.to_string(),
+            summary: approval_summary(tool_name, target_path),
+            diff_preview,
+            warning,
+            created_at_ms: now_ms(),
+        };
+        let (sender, receiver) = oneshot::channel();
+        self.lock().insert(
+            approval_id,
+            PendingApproval {
+                view: view.clone(),
+                sender,
+            },
+        );
+        (view, receiver)
+    }
+
+    pub fn resolve(&self, approval_id: &str, decision: ApprovalDecision) -> bool {
+        let removed = self.lock().remove(approval_id);
+        match removed {
+            Some(entry) => {
+                let effective = normalize_decision(&entry.view.tool_name, decision);
+                let _ = entry.sender.send(effective);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn discard(&self, approval_id: &str) -> bool {
+        self.lock().remove(approval_id).is_some()
+    }
+
+    pub fn deny_conversation(&self, conversation_id: &str) -> usize {
+        let mut pending = self.lock();
+        let ids: Vec<String> = pending
+            .iter()
+            .filter(|(_, item)| item.view.conversation_id == conversation_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut count = 0;
+        for id in ids {
+            if let Some(entry) = pending.remove(&id) {
+                let _ = entry.sender.send(ApprovalDecision::Deny);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn pending(&self) -> Vec<PendingApprovalView> {
+        let mut out: Vec<PendingApprovalView> =
+            self.lock().values().map(|item| item.view.clone()).collect();
+        out.sort_by_key(|item| item.created_at_ms);
+        out
+    }
+}
+
+pub async fn await_approval(
+    receiver: oneshot::Receiver<ApprovalDecision>,
+    cancel: CancellationToken,
+    timeout: Duration,
+) -> ApprovalDecision {
+    tokio::select! {
+        _ = cancel.cancelled() => ApprovalDecision::Deny,
+        _ = tokio::time::sleep(timeout) => ApprovalDecision::Deny,
+        decision = receiver => decision.unwrap_or(ApprovalDecision::Deny),
+    }
 }
 
 pub fn now_ms() -> i64 {
@@ -610,5 +801,84 @@ mod tests {
                 sound: false
             }
         );
+    }
+
+    #[tokio::test]
+    async fn approval_registry_wakes_waiter_for_allow_once_and_deny() {
+        let registry = ApprovalRegistry::new();
+        let (view, rx) = registry.register(
+            "conv-a",
+            7,
+            "write_file",
+            "D:/notes/todo.md",
+            Some("+hello".to_string()),
+            None,
+        );
+        assert_eq!(view.summary, "想修改 D:/notes/todo.md");
+        assert_eq!(registry.pending().len(), 1);
+        assert!(registry.resolve(&view.approval_id, ApprovalDecision::AllowOnce));
+        let decision = await_approval(rx, CancellationToken::new(), APPROVAL_TIMEOUT).await;
+        assert_eq!(decision, ApprovalDecision::AllowOnce);
+        assert!(registry.pending().is_empty());
+        assert!(!registry.resolve(&view.approval_id, ApprovalDecision::Deny));
+
+        let (view, rx) =
+            registry.register("conv-a", 8, "write_file", "D:/notes/todo.md", None, None);
+        assert!(registry.resolve(&view.approval_id, ApprovalDecision::Deny));
+        let decision = await_approval(rx, CancellationToken::new(), APPROVAL_TIMEOUT).await;
+        assert_eq!(decision, ApprovalDecision::Deny);
+    }
+
+    #[tokio::test]
+    async fn delete_file_ignores_allow_session_write_and_becomes_allow_once() {
+        let registry = ApprovalRegistry::new();
+        let (view, rx) =
+            registry.register("conv-a", 1, "delete_file", "D:/notes/old.md", None, None);
+        assert!(registry.resolve(&view.approval_id, ApprovalDecision::AllowSessionWrite));
+        let decision = await_approval(rx, CancellationToken::new(), APPROVAL_TIMEOUT).await;
+        assert_eq!(decision, ApprovalDecision::AllowOnce);
+        assert_eq!(
+            normalize_decision("write_file", ApprovalDecision::AllowSessionWrite),
+            ApprovalDecision::AllowSessionWrite
+        );
+
+        let (view, rx) =
+            registry.register("conv-a", 2, "write_file", "D:/notes/todo.md", None, None);
+        assert!(registry.resolve(&view.approval_id, ApprovalDecision::AllowSessionWrite));
+        let decision = await_approval(rx, CancellationToken::new(), APPROVAL_TIMEOUT).await;
+        assert_eq!(decision, ApprovalDecision::AllowSessionWrite);
+    }
+
+    #[tokio::test]
+    async fn cancel_token_interrupts_pending_approval() {
+        let registry = ApprovalRegistry::new();
+        let (view, rx) =
+            registry.register("conv-b", 3, "write_file", "D:/notes/todo.md", None, None);
+        let (_second_view, second_rx) =
+            registry.register("conv-b", 3, "delete_file", "D:/notes/old.md", None, None);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let started = std::time::Instant::now();
+        let decision = await_approval(rx, cancel, APPROVAL_TIMEOUT).await;
+        assert_eq!(decision, ApprovalDecision::Deny);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(registry.discard(&view.approval_id));
+        assert_eq!(registry.deny_conversation("conv-b"), 1);
+        let decision = await_approval(second_rx, CancellationToken::new(), APPROVAL_TIMEOUT).await;
+        assert_eq!(decision, ApprovalDecision::Deny);
+        assert!(registry.pending().is_empty());
+    }
+
+    #[tokio::test]
+    async fn approval_times_out_to_deny() {
+        let registry = ApprovalRegistry::new();
+        let (view, rx) =
+            registry.register("conv-c", 4, "write_file", "D:/notes/todo.md", None, None);
+        let started = std::time::Instant::now();
+        let decision =
+            await_approval(rx, CancellationToken::new(), Duration::from_millis(40)).await;
+        assert_eq!(decision, ApprovalDecision::Deny);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(registry.discard(&view.approval_id));
     }
 }

@@ -4,6 +4,7 @@ import {
   api,
   errorText,
   toGracefulError,
+  type ApprovalDecision,
   type AttachmentRecord,
   type Conversation,
   type GenerationPhase,
@@ -11,11 +12,23 @@ import {
   type MemoryRevision,
   type MemoryUpdatedPayload,
   type Message,
+  type PendingApproval,
   type RuntimeSnapshot,
   type StreamPayload,
+  type ToolCallRecord,
   type UnreadClearedPayload,
 } from "../api";
 import { armNotifySound, listenNotifySound } from "../utils/sound";
+
+export interface BubbleTool {
+  callId: string;
+  toolName: string;
+  targetPath: string;
+  status: string;
+  summary: string;
+  detailText?: string | null;
+  diffPreview?: string | null;
+}
 
 export interface Bubble {
   key: string;
@@ -24,6 +37,7 @@ export interface Bubble {
   streaming?: boolean;
   messageId?: number;
   attachments?: AttachmentRecord[];
+  tools?: BubbleTool[];
 }
 
 export interface ConversationRuntime {
@@ -81,6 +95,8 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
   const runtimes = reactive<Record<string, ConversationRuntime>>({});
   const failures = reactive<Record<string, GracefulError>>({});
   const revisions = reactive<Record<string, MemoryRevision[]>>({});
+  const liveTools = reactive<Record<string, BubbleTool[]>>({});
+  const approvals = reactive<Record<string, PendingApproval[]>>({});
   const totalUnread = ref(0);
 
   const maxGeneration: Record<string, number> = {};
@@ -96,9 +112,11 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
     () => failures[activeId.value] ?? null,
   );
   const streaming = computed(() => activeRuntime.value !== null);
+  const activeApprovals = computed<PendingApproval[]>(() => approvals[activeId.value] ?? []);
   const visibleMessages = computed<Bubble[]>(() => {
     const runtime = activeRuntime.value;
     if (!runtime) return messages.value;
+    const tools = liveTools[activeId.value];
     return [
       ...messages.value,
       {
@@ -106,6 +124,7 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
         role: "assistant",
         content: runtime.partial_text,
         streaming: true,
+        tools: tools && tools.length > 0 ? tools : undefined,
       },
     ];
   });
@@ -133,12 +152,34 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
     const seq = ++loadSeq;
     loadPendingFor = convId;
     try {
-      const [list, revisionList] = await Promise.all([
+      const [list, revisionList, toolCallList] = await Promise.all([
         api.messages(convId),
         api.memoryRevisions(convId).catch(() => [] as MemoryRevision[]),
+        api.getToolCalls(convId).catch(() => [] as ToolCallRecord[]),
       ]);
       if (seq !== loadSeq || activeId.value !== convId) return;
-      messages.value = list.map(toBubble);
+      const grouped = new Map<number, BubbleTool[]>();
+      for (const record of toolCallList) {
+        if (typeof record.message_id !== "number") continue;
+        const tool: BubbleTool = {
+          callId: record.id,
+          toolName: record.tool_name,
+          targetPath: record.target_path,
+          status: record.status,
+          summary: record.summary,
+          detailText: record.detail_text ?? null,
+          diffPreview: null,
+        };
+        const bucket = grouped.get(record.message_id) ?? [];
+        bucket.push(tool);
+        grouped.set(record.message_id, bucket);
+      }
+      messages.value = list.map((message) => {
+        const bubble = toBubble(message);
+        const tools = grouped.get(message.id);
+        if (tools && tools.length > 0) bubble.tools = tools;
+        return bubble;
+      });
       revisions[convId] = revisionList;
       const deferred = pendingFinals[convId];
       delete pendingFinals[convId];
@@ -152,13 +193,20 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
     }
   }
 
-  function queueFinal(convId: string, content: string, messageId: number | undefined, generationId: number) {
-    if (!content) return;
+  function queueFinal(
+    convId: string,
+    content: string,
+    messageId: number | undefined,
+    generationId: number,
+    tools?: BubbleTool[],
+  ) {
+    if (!content && !(tools && tools.length > 0)) return;
     const bubble: Bubble = {
       key: String(messageId ?? `done-${convId}-${generationId}`),
       role: "assistant",
       content,
       messageId,
+      tools: tools && tools.length > 0 ? tools : undefined,
     };
     if (loadPendingFor === convId) {
       pendingFinals[convId] = bubble;
@@ -166,6 +214,29 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
     }
     if (messages.value.some((item) => item.key === bubble.key)) return;
     messages.value.push(bubble);
+  }
+
+  function upsertLiveTool(convId: string, entry: BubbleTool) {
+    const list = liveTools[convId] ?? (liveTools[convId] = []);
+    const index = list.findIndex((item) => item.callId === entry.callId);
+    if (index >= 0) list.splice(index, 1, { ...list[index], ...entry });
+    else list.push(entry);
+  }
+
+  function addPendingApproval(approval: PendingApproval) {
+    const list =
+      approvals[approval.conversation_id] ?? (approvals[approval.conversation_id] = []);
+    const index = list.findIndex((item) => item.approval_id === approval.approval_id);
+    if (index >= 0) list.splice(index, 1, approval);
+    else list.push(approval);
+  }
+
+  function dropPendingApproval(convId: string, approvalId: string) {
+    const list = approvals[convId];
+    if (!list) return;
+    const next = list.filter((item) => item.approval_id !== approvalId);
+    if (next.length === 0) delete approvals[convId];
+    else approvals[convId] = next;
   }
 
   function handleStream(payload: StreamPayload) {
@@ -184,6 +255,7 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
           partial_text: "",
           started_at_ms: Date.now(),
         };
+        liveTools[convId] = [];
       }
       return;
     }
@@ -204,9 +276,70 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
       return;
     }
 
+    if (
+      payload.kind === "tool_started" ||
+      payload.kind === "approval_required" ||
+      payload.kind === "tool_finished"
+    ) {
+      const tool = payload.tool;
+      if (!tool) return;
+      const callId = tool.call_id || `local-${generationId}-${tool.tool_name}`;
+      if (payload.kind === "tool_started") {
+        upsertLiveTool(convId, {
+          callId,
+          toolName: tool.tool_name,
+          targetPath: tool.target_path,
+          status: tool.status,
+          summary: tool.summary,
+          detailText: tool.detail_text ?? null,
+          diffPreview: tool.diff_preview ?? null,
+        });
+        return;
+      }
+      if (payload.kind === "approval_required") {
+        upsertLiveTool(convId, {
+          callId,
+          toolName: tool.tool_name,
+          targetPath: tool.target_path,
+          status: "pending_approval",
+          summary: tool.summary,
+          detailText: tool.detail_text ?? null,
+          diffPreview: tool.diff_preview ?? null,
+        });
+        if (tool.approval_id) {
+          addPendingApproval({
+            approval_id: tool.approval_id,
+            conversation_id: convId,
+            generation_id: generationId,
+            tool_name: tool.tool_name,
+            target_path: tool.target_path,
+            summary: tool.summary,
+            diff_preview: tool.diff_preview ?? null,
+            warning: tool.warning ?? null,
+            created_at_ms: Date.now(),
+          });
+        }
+        return;
+      }
+      upsertLiveTool(convId, {
+        callId,
+        toolName: tool.tool_name,
+        targetPath: tool.target_path,
+        status: tool.status,
+        summary: tool.summary,
+        detailText: tool.detail_text ?? null,
+        diffPreview: null,
+      });
+      if (tool.approval_id) dropPendingApproval(convId, tool.approval_id);
+      return;
+    }
+
     const current = runtimes[convId];
     if (current && current.generation_id > generationId) return;
     delete runtimes[convId];
+    const toolsSnapshot = [...(liveTools[convId] ?? [])];
+    delete liveTools[convId];
+    delete approvals[convId];
 
     if (payload.kind === "completed") {
       delete failures[convId];
@@ -216,6 +349,7 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
           payload.final_content ?? "",
           payload.message_id,
           generationId,
+          toolsSnapshot,
         );
       }
       patchConversation(convId, {
@@ -235,6 +369,7 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
           payload.final_content ?? "",
           payload.message_id,
           generationId,
+          toolsSnapshot,
         );
         options.onToast("已停止生成");
       }
@@ -315,6 +450,12 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
 
     await refreshConversations();
     try {
+      const pending = await api.getPendingApprovals();
+      for (const item of pending) addPendingApproval(item);
+    } catch {
+      options.onToast("待确认的文件操作没读到，稍后可能有遗漏");
+    }
+    try {
       const snapshots = await api.runtimeSnapshots();
       for (const snap of snapshots) mergeSnapshot(snap);
     } catch {
@@ -383,6 +524,8 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
       delete runtimes[id];
       delete failures[id];
       delete pendingFinals[id];
+      delete liveTools[id];
+      delete approvals[id];
       maxGeneration[id] = -1;
       await refreshConversations();
       if (activeId.value !== id) return;
@@ -469,6 +612,23 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
     delete failures[convId];
   }
 
+  async function resolveApproval(
+    convId: string,
+    approvalId: string,
+    decision: ApprovalDecision,
+  ) {
+    try {
+      const resolved = await api.resolveToolApproval(approvalId, decision);
+      if (!resolved) {
+        options.onToast("这张确认卡片已经失效，可能已超时或被取消。");
+      }
+    } catch (err) {
+      options.onToast(errorText(err));
+    } finally {
+      dropPendingApproval(convId, approvalId);
+    }
+  }
+
   return {
     conversations,
     activeId,
@@ -477,6 +637,8 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
     runtimes,
     failures,
     revisions,
+    approvals,
+    activeApprovals,
     totalUnread,
     activeRuntime,
     activeFailure,
@@ -492,6 +654,7 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
     retry,
     stop,
     clearFailure,
+    resolveApproval,
     revisionForMessage,
     undoRevision,
   };

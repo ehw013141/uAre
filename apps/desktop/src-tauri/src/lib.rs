@@ -7,10 +7,13 @@ use std::sync::{Arc, Mutex};
 
 use tauri::{Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use uare_engine::tools::PathLocks;
 use uare_storage::db::ChatDb;
 use uare_storage::AppPaths;
 
-use runtime::{AppState, GenerationRegistry, UiPresenceState, DEFAULT_MAX_CONCURRENT};
+use runtime::{
+    AppState, ApprovalRegistry, GenerationRegistry, UiPresenceState, DEFAULT_MAX_CONCURRENT,
+};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -41,6 +44,8 @@ pub fn run() {
                     window_focused: true,
                     window_visible: true,
                 })),
+                approvals: Arc::new(ApprovalRegistry::new()),
+                path_locks: Arc::new(PathLocks::new()),
             });
             tray::setup_tray(app.handle())?;
             tray::refresh_tray(app.handle(), total_unread);
@@ -105,7 +110,13 @@ pub fn run() {
             commands::save_memory,
             commands::set_auto_remember,
             commands::get_memory_revisions,
-            commands::undo_memory_revision
+            commands::undo_memory_revision,
+            commands::get_tool_calls,
+            commands::resolve_tool_approval,
+            commands::get_pending_approvals,
+            commands::get_agent_policy,
+            commands::set_agent_scope,
+            commands::open_agent_workspace
         ])
         .run(tauri::generate_context!())
         .expect("failed to launch uAre");
