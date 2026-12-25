@@ -1,0 +1,16 @@
+schema_version = 1
+
+[active]
+agent_id = "default"
+onboarding_completed = false
+
+[provider]
+preset = "deepseek"
+base_url = "https://api.deepseek.com"
+model = "deepseek-flash"
+reasoning_effort = "low"
+
+[notifications]
+sound_enabled = true
+flash_enabled = true
+toast_enabled = true

@@ -1,0 +1,99 @@
+# uAre 架构宪法
+
+> 本文件是 uAre 的最高工程约束。任何功能、重构或第三方引入，与本文冲突时以本文为准；确需突破时，先改本文并留下决策记录，再改代码。
+
+## 1. 定位
+
+uAre 是一个**本地优先、单窗轻量、可携带**的桌面 AI 伙伴：
+
+- 用户拥有自己的数据目录、自己的模型连接与自己的访问密钥。
+- 伙伴的人格来自可读、可改、可替换的本地文本（`SOUL.md` / `onboarding.md` / `MEMORY.md`），而不是藏在云端。
+- 界面像聊天软件一样安静，只保留“和伙伴说话”这一件事。
+
+## 2. 目标
+
+1. 双击即用：首次启动完成自展开，填入访问密钥并通过一次真实对话探针后即可进入聊天。
+2. 双模式数据：默认落在 `%APPDATA%\uAre\`；可执行文件同级放置 `portable.flag` 时落在同级 `.\data\`。
+3. 底模可升级、用户数据零丢失：内嵌模板只在“目标不存在”时展开，永不覆盖用户文件。
+4. 凭据隔离：访问密钥只存 Windows Credential Manager，任何配置文件、日志、界面回传都不含明文密钥。
+5. 人格可切换：官方模板（默认伙伴、`小满`）按需实例化为独立目录，切换后主窗即时生效。
+6. 全界面大白话：面向普通用户，不出现工程术语与内部实现名词。
+
+## 3. 非目标（红线）
+
+以下能力在本阶段明确**不做**，也禁止顺手加壳：
+
+- 不建 `uare-engine` / `uare-cards` / `uare-extension` 等未到阶段的空壳 crate。
+- 不引入 SQLite、向量库或任何本地数据库；Phase 1A 只用 TOML + 文件目录。
+- 不做 LLM 流式对话循环、多轮上下文管理、思维链清洗（归 Phase 1B / v0.2）。
+- 不做真实音效播放、托盘闪烁、系统弹窗（Phase 1B 接入；Phase 1A 只持久化开关）。
+- 不引入 MCP、插件市场、PNG 卡片渲染、全局热键、多窗口工作台。
+- 不引入第二套 UI 组件库，前端只允许 Vue 3 + Tailwind CSS。
+- 不在配置或界面暴露 `temperature` 及类似采样参数。
+- 不在 `config.toml`、日志、`localStorage`、IPC 返回值中出现明文 `api_key`。
+- 不修改数据目录以外的系统文件或其它项目目录。
+
+## 4. 隐藏思维链与工具流铁律
+
+1. **思维链永不外显**：模型返回的隐藏推理内容（如 `reasoning_content` 等厂商扩展字段）一律在接入层丢弃，不落盘、不入库、不进日志、不写记忆、不回传界面。
+2. **只展示可交付结果**：界面只呈现面向用户的正文、明确的步骤摘要与工具调用结果；任何“内心独白”式内容都不属于产品输出。
+3. **工具流可审计但受限**：工具调用必须经过白名单授权，参数与结果可记录；记录中不得夹带密钥、凭据或隐藏推理。
+4. **不依赖私有推理字段**：请求协议只使用公开的标准字段；`reasoning_effort` 仅作为公开的思考深度档位透传，不解析厂商私有载荷。
+5. **最小权限**：工具与命令按需申请、用完即收；外发、删除、结构变更类操作必须由用户明确确认。
+
+## 5. 分层
+
+```
+apps/desktop             Tauri 2 + Vue 3 + TypeScript + Tailwind CSS
+  src/                   两个最小视图：首次唤醒卡片 / 极简单窗聊天
+  src-tauri/             IPC 桥接（6 个命令），不承载业务逻辑
+crates/uare-storage      纯 Rust 能力层
+  paths.rs               %APPDATA%\uAre 与 portable.flag 双模式
+  bootstrap.rs           rust-embed 首次启动幂等展开（缺失才补齐）
+  config.rs              config.toml 强类型读写，拒绝明文密钥
+  agents.rs              伙伴资料卡、官方模板列举、按需实例化与切换
+  vault.rs               Windows Credential Manager 封装
+templates/default-kit    编译内嵌的官方底模（无隐私、无私人路径）
+```
+
+依赖方向单向：`desktop -> uare-storage`，`uare-storage` 不依赖任何 UI 或 Tauri。
+
+## 6. 数据目录
+
+```
+<data_dir>/
+├── config.toml
+├── agents/
+│   ├── default/  agent.toml  SOUL.md  onboarding.md  MEMORY.md
+│   └── xiaoman/  agent.toml  SOUL.md        （切换时按需实例化）
+├── presets/      官方模板只读镜像（由内嵌模板展开）
+├── skills/       本地技能目录（预留）
+└── workspace/    伙伴工作区（预留）
+```
+
+`config.toml` 契约（`schema_version = 1`）：
+
+- `[active]`：`agent_id`、`onboarding_completed`
+- `[provider]`：`preset`、`base_url`、`model`、`reasoning_effort`（`none | low | medium | high`，默认 `low`）
+- `[notifications]`：`sound_enabled`、`flash_enabled`、`toast_enabled`（默认均为 `true`）
+
+反序列化启用 `deny_unknown_fields`；出现 `api_key` 等未知字段即视为配置损坏，拒绝加载。
+
+## 7. 连接与凭据
+
+- 连通测试固定为 `POST <base_url>/chat/completions`，超时 10 秒，请求体 `{"model", "messages":[{"role":"user","content":"hi"}], "max_tokens":1}`。
+- `base_url` 规范化：去尾部 `/`，并折叠误贴的 `/chat/completions` 后缀。
+- 仅当探针返回 2xx 才写入凭据与配置；失败一律映射为大白话中文错误且零写入。
+- 凭据位置：Service `uAre.desktop`，User `provider.default.api_key`。
+
+## 8. 阶段
+
+- **Phase 1A（当前）**：仓库骨架、双底模、路径与配置、凭据隔离、6 个 IPC、两个最小视图。
+- **Phase 1B**：流式对话、思考深度透传与隐藏推理丢弃、声音/闪烁/弹窗真实触发、状态副标题。
+- **v0.2+**：记忆、技能、卡片等扩展，均须先过本宪法红线审查。
+
+## 9. 变更纪律
+
+- 先核查现状，再增量修改；不覆盖用户文件，不顺手重排目录。
+- 任何新增顶层目录或 crate，必须先更新本文并说明阶段归属。
+- 每次改动以真实命令输出为准：`cargo fmt --check`、`cargo check`、`cargo test`、前端 `typecheck` / `build`、Tauri 本地验证。

@@ -1,0 +1,295 @@
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::StorageError;
+
+pub const DEFAULT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub active: ActiveConfig,
+    #[serde(default)]
+    pub provider: ProviderConfig,
+    #[serde(default)]
+    pub notifications: NotificationsConfig,
+}
+
+fn default_schema_version() -> u32 {
+    DEFAULT_SCHEMA_VERSION
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            schema_version: DEFAULT_SCHEMA_VERSION,
+            active: ActiveConfig::default(),
+            provider: ProviderConfig::default(),
+            notifications: NotificationsConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveConfig {
+    #[serde(default = "default_agent_id")]
+    pub agent_id: String,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+}
+
+fn default_agent_id() -> String {
+    "default".to_string()
+}
+
+impl Default for ActiveConfig {
+    fn default() -> Self {
+        Self {
+            agent_id: default_agent_id(),
+            onboarding_completed: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    #[default]
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+impl fmt::Display for ReasoningEffort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ReasoningEffort {
+    type Err = StorageError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            other => Err(StorageError::InvalidConfig(format!(
+                "不支持的思考深度：{other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderConfig {
+    #[serde(default = "default_preset")]
+    pub preset: String,
+    #[serde(default = "default_base_url")]
+    pub base_url: String,
+    #[serde(default = "default_model")]
+    pub model: String,
+    #[serde(default)]
+    pub reasoning_effort: ReasoningEffort,
+}
+
+fn default_preset() -> String {
+    "deepseek".to_string()
+}
+
+fn default_base_url() -> String {
+    "https://api.deepseek.com".to_string()
+}
+
+fn default_model() -> String {
+    "deepseek-flash".to_string()
+}
+
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self {
+            preset: default_preset(),
+            base_url: default_base_url(),
+            model: default_model(),
+            reasoning_effort: ReasoningEffort::Low,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationsConfig {
+    #[serde(default = "default_true")]
+    pub sound_enabled: bool,
+    #[serde(default = "default_true")]
+    pub flash_enabled: bool,
+    #[serde(default = "default_true")]
+    pub toast_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            sound_enabled: true,
+            flash_enabled: true,
+            toast_enabled: true,
+        }
+    }
+}
+
+pub fn config_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("config.toml")
+}
+
+pub fn load_config(data_dir: &Path) -> Result<Config, StorageError> {
+    let path = config_path(data_dir);
+    if !path.exists() {
+        let cfg = Config::default();
+        save_config(data_dir, &cfg)?;
+        return Ok(cfg);
+    }
+    let text = fs::read_to_string(&path)?;
+    Ok(toml::from_str(&text)?)
+}
+
+pub fn save_config(data_dir: &Path, cfg: &Config) -> Result<(), StorageError> {
+    let text = toml::to_string_pretty(cfg)?;
+    if text.contains("api_key") {
+        return Err(StorageError::InvalidConfig(
+            "配置中禁止写入访问密钥明文".to_string(),
+        ));
+    }
+    fs::create_dir_all(data_dir)?;
+    fs::write(config_path(data_dir), text)?;
+    Ok(())
+}
+
+pub fn update_preferences(
+    data_dir: &Path,
+    reasoning_effort: ReasoningEffort,
+    notifications: NotificationsConfig,
+) -> Result<Config, StorageError> {
+    let mut cfg = load_config(data_dir)?;
+    cfg.provider.reasoning_effort = reasoning_effort;
+    cfg.notifications = notifications;
+    save_config(data_dir, &cfg)?;
+    Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Templates;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "uare-config-{}-{}-{}",
+            name,
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn default_template_deserializes_with_safe_defaults() {
+        let template = Templates::get("config.toml").unwrap();
+        let raw = std::str::from_utf8(template.data.as_ref()).unwrap();
+        let cfg: Config = toml::from_str(raw).unwrap();
+
+        assert_eq!(cfg.schema_version, 1);
+        assert_eq!(cfg.active.agent_id, "default");
+        assert!(!cfg.active.onboarding_completed);
+        assert_eq!(cfg.provider.reasoning_effort, ReasoningEffort::Low);
+        assert_eq!(cfg.provider.reasoning_effort.as_str(), "low");
+        assert_eq!(cfg.provider.preset, "deepseek");
+        assert_eq!(cfg.provider.base_url, "https://api.deepseek.com");
+        assert_eq!(cfg.provider.model, "deepseek-flash");
+        assert!(cfg.notifications.sound_enabled);
+        assert!(cfg.notifications.flash_enabled);
+        assert!(cfg.notifications.toast_enabled);
+
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!serialized.contains("api_key"));
+        assert!(serialized.contains("reasoning_effort = \"low\""));
+        assert!(serialized.contains("sound_enabled = true"));
+        assert!(serialized.contains("flash_enabled = true"));
+        assert!(serialized.contains("toast_enabled = true"));
+    }
+
+    #[test]
+    fn config_rejects_plaintext_api_key_and_roundtrips() {
+        let dir = temp_dir("reject-key");
+        let cfg = Config::default();
+        save_config(&dir, &cfg).unwrap();
+        let loaded = load_config(&dir).unwrap();
+        assert_eq!(loaded, cfg);
+
+        let tampered = fs::read_to_string(config_path(&dir)).unwrap().replace(
+            "model = \"deepseek-flash\"",
+            "model = \"deepseek-flash\"\napi_key = \"sk-should-not-be-here\"",
+        );
+        fs::write(config_path(&dir), tampered).unwrap();
+        assert!(load_config(&dir).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_preferences_persists_effort_and_notifications() {
+        let dir = temp_dir("prefs");
+        save_config(&dir, &Config::default()).unwrap();
+
+        let updated = update_preferences(
+            &dir,
+            ReasoningEffort::High,
+            NotificationsConfig {
+                sound_enabled: false,
+                flash_enabled: true,
+                toast_enabled: false,
+            },
+        )
+        .unwrap();
+
+        let reloaded = load_config(&dir).unwrap();
+        assert_eq!(reloaded, updated);
+        assert_eq!(reloaded.provider.reasoning_effort, ReasoningEffort::High);
+        assert!(!reloaded.notifications.sound_enabled);
+        assert!(reloaded.notifications.flash_enabled);
+        assert!(!reloaded.notifications.toast_enabled);
+        assert_eq!(reloaded.provider.model, "deepseek-flash");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
