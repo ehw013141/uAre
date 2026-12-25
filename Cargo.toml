@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/uare-storage", "apps/desktop/src-tauri"]
+members = [
+    "crates/uare-storage",
+    "crates/uare-engine",
+    "apps/desktop/src-tauri",
+]
 
 [workspace.package]
 version = "0.1.0"

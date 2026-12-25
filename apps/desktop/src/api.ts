@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 export type ReasoningEffort = "none" | "low" | "medium" | "high";
 
@@ -46,6 +46,54 @@ export interface ProviderInput {
   reasoning_effort: ReasoningEffort;
 }
 
+export interface Conversation {
+  id: string;
+  agent_id: string;
+  agent_name: string;
+  title: string;
+  last_message_preview: string;
+  pinned: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface Message {
+  id: number;
+  conversation_id: string;
+  role: string;
+  content: string;
+  created_at: number;
+}
+
+export type StreamEvent =
+  | { kind: "thinking" }
+  | { kind: "typing" }
+  | { kind: "delta"; text: string };
+
+export interface SendResult {
+  conversation: Conversation | null;
+  assistant_message: Message | null;
+  cancelled: boolean;
+}
+
+export interface GracefulError {
+  message: string;
+  action: "retry" | "check_key";
+}
+
+export function toGracefulError(err: unknown): GracefulError | null {
+  if (err && typeof err === "object" && "message" in err && "action" in err) {
+    const candidate = err as Partial<GracefulError>;
+    if (
+      typeof candidate.message === "string" &&
+      (candidate.action === "retry" || candidate.action === "check_key")
+    ) {
+      return candidate as GracefulError;
+    }
+  }
+  return null;
+}
+
 export const api = {
   bootstrapState: () => invoke<BootstrapState>("get_bootstrap_state"),
   testAndSaveProvider: (input: ProviderInput) =>
@@ -58,9 +106,31 @@ export const api = {
   agentAndPresets: () => invoke<AgentAndPresets>("get_active_agent_and_presets"),
   switchAgent: (agentId: string) => invoke<AgentMeta>("switch_agent", { agentId }),
   openDataDir: () => invoke<string>("open_data_dir"),
+  listConversations: () => invoke<Conversation[]>("list_conversations"),
+  createConversation: (agentId?: string) =>
+    invoke<Conversation>("create_conversation", { agentId }),
+  messages: (conversationId: string) =>
+    invoke<Message[]>("get_messages", { conversationId }),
+  renameConversation: (conversationId: string, title: string) =>
+    invoke<Conversation>("rename_conversation", { conversationId, title }),
+  setConversationPinned: (conversationId: string, pinned: boolean) =>
+    invoke<Conversation>("set_conversation_pinned", { conversationId, pinned }),
+  deleteConversation: (conversationId: string) =>
+    invoke<boolean>("delete_conversation", { conversationId }),
+  searchConversations: (query: string) =>
+    invoke<string[]>("search_conversations", { query }),
+  sendMessage: (conversationId: string, text: string, onEvent: Channel<StreamEvent>) =>
+    invoke<SendResult>("send_message", { conversationId, text, onEvent }),
+  retryReply: (conversationId: string, onEvent: Channel<StreamEvent>) =>
+    invoke<SendResult>("retry_reply", { conversationId, onEvent }),
+  stopGeneration: () => invoke<void>("stop_generation"),
+  setSidebarCollapsed: (collapsed: boolean) =>
+    invoke<void>("set_sidebar_collapsed", { collapsed }),
 };
 
 export function errorText(err: unknown): string {
+  const graceful = toGracefulError(err);
+  if (graceful) return graceful.message;
   if (typeof err === "string" && err.trim()) return err;
   if (err instanceof Error && err.message.trim()) return err.message;
   return "出了点问题，请稍后再试。";

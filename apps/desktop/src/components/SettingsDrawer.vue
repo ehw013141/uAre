@@ -8,6 +8,7 @@ import {
   type ProviderConfig,
   type ReasoningEffort,
 } from "../api";
+import { providerPresets } from "../constants/providers";
 
 const props = defineProps<{
   open: boolean;
@@ -43,21 +44,7 @@ const connecting = ref(false);
 const connectError = ref("");
 const connectOk = ref("");
 
-const providerPresets: Record<string, { base_url: string; model: string }> = {
-  deepseek: { base_url: "https://api.deepseek.com", model: "deepseek-flash" },
-  ark: { base_url: "https://ark.cn-beijing.volces.com/api/v3", model: "doubao-seed-1-6-250615" },
-  siliconflow: { base_url: "https://api.siliconflow.cn/v1", model: "deepseek-ai/DeepSeek-V3" },
-  openai: { base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
-  custom: { base_url: "", model: "" },
-};
-
-const providerOptions = [
-  { id: "deepseek", label: "DeepSeek" },
-  { id: "ark", label: "火山方舟" },
-  { id: "siliconflow", label: "硅基流动" },
-  { id: "openai", label: "OpenAI" },
-  { id: "custom", label: "自定义" },
-];
+const providerOptions = providerPresets;
 
 watch(
   () => props.provider,
@@ -79,7 +66,7 @@ watch(
 );
 
 watch(presetId, (id) => {
-  const option = providerPresets[id];
+  const option = providerPresets.find((p) => p.id === id);
   if (!option) return;
   baseUrl.value = option.base_url;
   model.value = option.model;
@@ -87,13 +74,8 @@ watch(presetId, (id) => {
   connectOk.value = "";
 });
 
-async function chooseAgent(agent: AgentMeta) {
-  if (agent.id === props.activeId) return;
-  try {
-    emit("switch-agent", agent.id);
-  } catch (err) {
-    emit("toast", errorText(err));
-  }
+function chooseAgent(agent: AgentMeta) {
+  emit("switch-agent", agent.id);
 }
 
 async function chooseEffort(value: ReasoningEffort) {

@@ -23,9 +23,9 @@ uAre 是一个**本地优先、单窗轻量、可携带**的桌面 AI 伙伴：
 
 以下能力在本阶段明确**不做**，也禁止顺手加壳：
 
-- 不建 `uare-engine` / `uare-cards` / `uare-extension` 等未到阶段的空壳 crate。
-- 不引入 SQLite、向量库或任何本地数据库；Phase 1A 只用 TOML + 文件目录。
-- 不做 LLM 流式对话循环、多轮上下文管理、思维链清洗（归 Phase 1B / v0.2）。
+- 不建 `uare-cards` / `uare-extension` 等未到阶段的空壳 crate（`uare-engine` 已于 Phase 1B-1 按批准范围建立）。
+- Phase 1A 只用 TOML + 文件目录；Phase 1B-1 起对话数据使用 `uare-storage/src/db.rs` 的本地 SQLite（`<data_dir>/data/chat.db`）。
+- 不做 LLM 流式对话循环、多轮上下文管理、思维链清洗（Phase 1A 红线；Phase 1B-1 已按批准范围接入）。
 - 不做真实音效播放、托盘闪烁、系统弹窗（Phase 1B 接入；Phase 1A 只持久化开关）。
 - 不引入 MCP、插件市场、PNG 卡片渲染、全局热键、多窗口工作台。
 - 不引入第二套 UI 组件库，前端只允许 Vue 3 + Tailwind CSS。
@@ -53,10 +53,15 @@ crates/uare-storage      纯 Rust 能力层
   config.rs              config.toml 强类型读写，拒绝明文密钥
   agents.rs              伙伴资料卡、官方模板列举、按需实例化与切换
   vault.rs               Windows Credential Manager 封装
+  db.rs                  SQLite（WAL）多会话、消息与 FTS5 检索
+crates/uare-engine       纯 Rust 对话能力层（零 UI 依赖）
+  prompt.rs              系统提示词组装与一次性新手引导退场
+  sanitizer.rs           双路隐藏思维链流式清洗状态机
+  client.rs              OpenAI 兼容流式 SSE、思考深度降级与中文报错
 templates/default-kit    编译内嵌的官方底模（无隐私、无私人路径）
 ```
 
-依赖方向单向：`desktop -> uare-storage`，`uare-storage` 不依赖任何 UI 或 Tauri。
+依赖方向单向：`desktop -> uare-engine -> uare-storage`，能力层不依赖任何 UI 或 Tauri。
 
 ## 6. 数据目录
 
@@ -68,7 +73,8 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 │   └── xiaoman/  agent.toml  SOUL.md        （切换时按需实例化）
 ├── presets/      官方模板只读镜像（由内嵌模板展开）
 ├── skills/       本地技能目录（预留）
-└── workspace/    伙伴工作区（预留）
+├── workspace/    伙伴工作区（预留）
+└── data/chat.db  对话、消息与检索索引（SQLite WAL）
 ```
 
 `config.toml` 契约（`schema_version = 1`）：
@@ -88,8 +94,9 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 
 ## 8. 阶段
 
-- **Phase 1A（当前）**：仓库骨架、双底模、路径与配置、凭据隔离、6 个 IPC、两个最小视图。
-- **Phase 1B**：流式对话、思考深度透传与隐藏推理丢弃、声音/闪烁/弹窗真实触发、状态副标题。
+- **Phase 1A**：仓库骨架、双底模、路径与配置、凭据隔离、6 个 IPC、两个最小视图。
+- **Phase 1B-1（当前）**：多会话 SQLite 存储与 FTS5 检索、`uare-engine` 流式对话、双路隐藏思维链清洗、思考深度映射与 400 自动降级、毫秒打断、大白话报错、630×640 双栏主界面与 420×640 侧栏收折。
+- **Phase 1B 其余**：声音/闪烁/弹窗真实触发。
 - **v0.2+**：记忆、技能、卡片等扩展，均须先过本宪法红线审查。
 
 ## 9. 变更纪律

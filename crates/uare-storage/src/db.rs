@@ -1,0 +1,722 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+
+use crate::StorageError;
+
+pub const CHAT_DB_DIR: &str = "data";
+pub const CHAT_DB_FILE: &str = "chat.db";
+pub const TITLE_MAX_CHARS: usize = 14;
+pub const PREVIEW_MAX_CHARS: usize = 40;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Conversation {
+    pub id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub title: String,
+    pub last_message_preview: String,
+    pub pinned: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Message {
+    pub id: i64,
+    pub conversation_id: String,
+    pub role: String,
+    pub content: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone)]
+pub struct ChatDb {
+    inner: Arc<Mutex<Connection>>,
+    path: PathBuf,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    let flat = collapse_whitespace(text);
+    let mut out: String = flat.chars().take(max).collect();
+    if flat.chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+
+pub fn auto_title(text: &str) -> String {
+    let title = truncate_chars(text, TITLE_MAX_CHARS);
+    if title.is_empty() {
+        "新对话".to_string()
+    } else {
+        title
+    }
+}
+
+pub fn preview_text(text: &str) -> String {
+    truncate_chars(text, PREVIEW_MAX_CHARS)
+}
+
+fn map_conversation(row: &Row<'_>) -> rusqlite::Result<Conversation> {
+    Ok(Conversation {
+        id: row.get(0)?,
+        agent_id: row.get(1)?,
+        agent_name: row.get(2)?,
+        title: row.get(3)?,
+        last_message_preview: row.get(4)?,
+        pinned: row.get::<_, i64>(5)? != 0,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+fn map_message(row: &Row<'_>) -> rusqlite::Result<Message> {
+    Ok(Message {
+        id: row.get(0)?,
+        conversation_id: row.get(1)?,
+        role: row.get(2)?,
+        content: row.get(3)?,
+        created_at: row.get(4)?,
+    })
+}
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    agent_name TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    last_message_preview TEXT NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content, tokenize='trigram');
+
+CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+    DELETE FROM messages_fts WHERE rowid = old.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF content ON messages BEGIN
+    DELETE FROM messages_fts WHERE rowid = old.id;
+    INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+END;
+"#;
+
+const CONVERSATION_COLUMNS: &str =
+    "id, agent_id, agent_name, title, last_message_preview, pinned, created_at, updated_at";
+
+fn migrate_agent_name(conn: &Connection) -> Result<(), StorageError> {
+    let has_column: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('conversations') WHERE name = 'agent_name'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_column == 0 {
+        conn.execute(
+            "ALTER TABLE conversations ADD COLUMN agent_name TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    let mut stmt =
+        conn.prepare("SELECT DISTINCT agent_id FROM conversations WHERE agent_name = ''")?;
+    let ids: Vec<String> = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    drop(stmt);
+    for id in ids {
+        let name = crate::agents::read_preset_meta(&id)
+            .map(|meta| meta.name)
+            .unwrap_or_else(|_| id.clone());
+        conn.execute(
+            "UPDATE conversations SET agent_name = ?1 WHERE agent_id = ?2 AND agent_name = ''",
+            params![name, id],
+        )?;
+    }
+    Ok(())
+}
+
+impl ChatDb {
+    pub fn open(data_dir: &Path) -> Result<Self, StorageError> {
+        let dir = data_dir.join(CHAT_DB_DIR);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(CHAT_DB_FILE);
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        conn.execute_batch(SCHEMA)?;
+        migrate_agent_name(&conn)?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(conn)),
+            path,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn conn(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
+        self.inner
+            .lock()
+            .map_err(|_| StorageError::Database("本地数据库暂时被占用，请稍后再试。".to_string()))
+    }
+
+    pub fn create_conversation(
+        &self,
+        agent_id: &str,
+        agent_name: &str,
+        greeting: &str,
+    ) -> Result<Conversation, StorageError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let now = now_ms();
+        let conv = Conversation {
+            id: uuid::Uuid::new_v4().to_string(),
+            agent_id: agent_id.to_string(),
+            agent_name: agent_name.to_string(),
+            title: agent_name.to_string(),
+            last_message_preview: preview_text(greeting),
+            pinned: false,
+            created_at: now,
+            updated_at: now,
+        };
+        tx.execute(
+            "INSERT INTO conversations (id, agent_id, agent_name, title, last_message_preview, pinned, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
+            params![
+                conv.id,
+                conv.agent_id,
+                conv.agent_name,
+                conv.title,
+                conv.last_message_preview,
+                conv.created_at,
+                conv.updated_at
+            ],
+        )?;
+        if !greeting.trim().is_empty() {
+            tx.execute(
+                "INSERT INTO messages (conversation_id, role, content, created_at)
+                 VALUES (?1, 'assistant', ?2, ?3)",
+                params![conv.id, greeting, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(conv)
+    }
+
+    pub fn list_conversations(&self) -> Result<Vec<Conversation>, StorageError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {CONVERSATION_COLUMNS} FROM conversations
+             ORDER BY pinned DESC, updated_at DESC, created_at DESC"
+        ))?;
+        let rows = stmt.query_map([], map_conversation)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_conversation(&self, id: &str) -> Result<Option<Conversation>, StorageError> {
+        let conn = self.conn()?;
+        let conv = conn
+            .query_row(
+                &format!("SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE id = ?1"),
+                params![id],
+                map_conversation,
+            )
+            .optional()?;
+        Ok(conv)
+    }
+
+    fn require_conversation(conn: &Connection, id: &str) -> Result<Conversation, StorageError> {
+        conn.query_row(
+            &format!("SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE id = ?1"),
+            params![id],
+            map_conversation,
+        )
+        .optional()?
+        .ok_or_else(|| StorageError::Database("找不到这个对话，可能已经被删除了。".to_string()))
+    }
+
+    pub fn rename_conversation(&self, id: &str, title: &str) -> Result<Conversation, StorageError> {
+        let title = collapse_whitespace(title);
+        if title.is_empty() {
+            return Err(StorageError::Database("对话名称不能为空。".to_string()));
+        }
+        let conn = self.conn()?;
+        Self::require_conversation(&conn, id)?;
+        conn.execute(
+            "UPDATE conversations SET title = ?1 WHERE id = ?2",
+            params![title, id],
+        )?;
+        Self::require_conversation(&conn, id)
+    }
+
+    pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<Conversation, StorageError> {
+        let conn = self.conn()?;
+        Self::require_conversation(&conn, id)?;
+        conn.execute(
+            "UPDATE conversations SET pinned = ?1 WHERE id = ?2",
+            params![i64::from(pinned), id],
+        )?;
+        Self::require_conversation(&conn, id)
+    }
+
+    pub fn delete_conversation(&self, id: &str) -> Result<bool, StorageError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM messages WHERE conversation_id = ?1",
+            params![id],
+        )?;
+        let removed = tx.execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(removed > 0)
+    }
+
+    pub fn messages(&self, conversation_id: &str) -> Result<Vec<Message>, StorageError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, conversation_id, role, content, created_at
+             FROM messages WHERE conversation_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![conversation_id], map_message)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_user_message(
+        &self,
+        conversation_id: &str,
+        content: &str,
+        agent_name: &str,
+    ) -> Result<(Message, Conversation), StorageError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let mut conv = Self::require_conversation(&tx, conversation_id)?;
+        let prior_user_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND role = 'user'",
+            params![conversation_id],
+            |row| row.get(0),
+        )?;
+        if prior_user_count == 0 && conv.title == agent_name {
+            let next_title = auto_title(content);
+            tx.execute(
+                "UPDATE conversations SET title = ?1 WHERE id = ?2",
+                params![next_title, conversation_id],
+            )?;
+            conv.title = next_title;
+        }
+        let now = now_ms();
+        tx.execute(
+            "INSERT INTO messages (conversation_id, role, content, created_at)
+             VALUES (?1, 'user', ?2, ?3)",
+            params![conversation_id, content, now],
+        )?;
+        let message_id = tx.last_insert_rowid();
+        let preview = preview_text(content);
+        tx.execute(
+            "UPDATE conversations
+             SET last_message_preview = ?1, updated_at = ?2
+             WHERE id = ?3",
+            params![preview, now, conversation_id],
+        )?;
+        tx.commit()?;
+        conv.last_message_preview = preview;
+        conv.updated_at = now;
+        Ok((
+            Message {
+                id: message_id,
+                conversation_id: conversation_id.to_string(),
+                role: "user".to_string(),
+                content: content.to_string(),
+                created_at: now,
+            },
+            conv,
+        ))
+    }
+
+    pub fn add_assistant_message(
+        &self,
+        conversation_id: &str,
+        content: &str,
+    ) -> Result<(Message, Conversation), StorageError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let mut conv = Self::require_conversation(&tx, conversation_id)?;
+        let now = now_ms();
+        tx.execute(
+            "INSERT INTO messages (conversation_id, role, content, created_at)
+             VALUES (?1, 'assistant', ?2, ?3)",
+            params![conversation_id, content, now],
+        )?;
+        let message_id = tx.last_insert_rowid();
+        let preview = preview_text(content);
+        tx.execute(
+            "UPDATE conversations
+             SET last_message_preview = ?1, updated_at = ?2
+             WHERE id = ?3",
+            params![preview, now, conversation_id],
+        )?;
+        tx.commit()?;
+        conv.last_message_preview = preview;
+        conv.updated_at = now;
+        Ok((
+            Message {
+                id: message_id,
+                conversation_id: conversation_id.to_string(),
+                role: "assistant".to_string(),
+                content: content.to_string(),
+                created_at: now,
+            },
+            conv,
+        ))
+    }
+
+    pub fn last_user_message(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<Message>, StorageError> {
+        let conn = self.conn()?;
+        let msg = conn
+            .query_row(
+                "SELECT id, conversation_id, role, content, created_at
+                 FROM messages WHERE conversation_id = ?1 AND role = 'user'
+                 ORDER BY id DESC LIMIT 1",
+                params![conversation_id],
+                map_message,
+            )
+            .optional()?;
+        Ok(msg)
+    }
+
+    pub fn count_user_messages(&self, agent_id: &str) -> Result<i64, StorageError> {
+        let conn = self.conn()?;
+        let count = conn.query_row(
+            "SELECT COUNT(*) FROM messages m
+             JOIN conversations c ON c.id = m.conversation_id
+             WHERE m.role = 'user' AND c.agent_id = ?1",
+            params![agent_id],
+            |row| row.get(0),
+        )?;
+        Ok(count)
+    }
+
+    pub fn search_conversations(&self, keyword: &str) -> Result<Vec<String>, StorageError> {
+        let keyword = keyword.trim();
+        if keyword.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        let escaped = keyword
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let mut out = Vec::new();
+        if keyword.chars().count() >= 3 {
+            let phrase = format!("\"{}\"", keyword.replace('"', "\"\""));
+            let mut stmt = conn.prepare(
+                "SELECT c.id FROM conversations c
+                 WHERE c.title LIKE ?1 ESCAPE '\\'
+                    OR c.agent_name LIKE ?1 ESCAPE '\\'
+                    OR c.id IN (
+                        SELECT m.conversation_id FROM messages_fts
+                        JOIN messages m ON m.id = messages_fts.rowid
+                        WHERE messages_fts MATCH ?2
+                    )
+                    OR c.id IN (
+                        SELECT DISTINCT conversation_id FROM messages
+                        WHERE content LIKE ?1 ESCAPE '\\'
+                    )
+                 ORDER BY c.pinned DESC, c.updated_at DESC, c.created_at DESC",
+            )?;
+            let rows = stmt.query_map(params![pattern, phrase], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT c.id FROM conversations c
+                 WHERE c.title LIKE ?1 ESCAPE '\\'
+                    OR c.agent_name LIKE ?1 ESCAPE '\\'
+                    OR c.id IN (
+                        SELECT DISTINCT conversation_id FROM messages
+                        WHERE content LIKE ?1 ESCAPE '\\'
+                    )
+                 ORDER BY c.pinned DESC, c.updated_at DESC, c.created_at DESC",
+            )?;
+            let rows = stmt.query_map(params![pattern], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "uare-db-{}-{}-{}",
+            name,
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn open_enables_wal_foreign_keys_and_creates_tables() {
+        let dir = temp_dir("wal");
+        let db = ChatDb::open(&dir).unwrap();
+        assert!(dir.join("data/chat.db").is_file());
+        let conn = db.conn().unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        let fk: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(fk, 1);
+        for table in ["conversations", "messages", "messages_fts"] {
+            let found: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, 1, "missing table {table}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conversation_lifecycle_auto_title_preview_and_manual_rename() {
+        let dir = temp_dir("lifecycle");
+        let db = ChatDb::open(&dir).unwrap();
+
+        let conv = db
+            .create_conversation(
+                "default",
+                "小芽",
+                "嗨，我是小芽！今天也来陪你一起把想做的事理清楚～",
+            )
+            .unwrap();
+        assert_eq!(conv.title, "小芽");
+        assert!(conv.last_message_preview.starts_with("嗨，我是小芽"));
+        assert_eq!(db.messages(&conv.id).unwrap().len(), 1);
+
+        let long_text = "  帮我   规划一下\n这个周末的两天短途行程，顺便看看天气  ";
+        let (user_msg, updated) = db.add_user_message(&conv.id, long_text, "小芽").unwrap();
+        assert_eq!(user_msg.role, "user");
+        let expected_title: String = long_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(14)
+            .collect();
+        assert_eq!(updated.title, format!("{expected_title}…"));
+        assert_eq!(updated.title.chars().count(), 15);
+        assert!(!updated.last_message_preview.contains('\n'));
+
+        let (_, after_reply) = db
+            .add_assistant_message(&conv.id, "第一天去古镇，第二天去爬山。")
+            .unwrap();
+        assert_eq!(
+            after_reply.last_message_preview,
+            "第一天去古镇，第二天去爬山。"
+        );
+        assert!(after_reply.updated_at >= after_reply.created_at);
+
+        db.rename_conversation(&conv.id, "周末计划").unwrap();
+        let manual = db.create_conversation("default", "小芽", "你好").unwrap();
+        db.rename_conversation(&manual.id, "我的专属对话").unwrap();
+        let (_, manual_after) = db
+            .add_user_message(&manual.id, "这是第一条消息，不应该覆盖手动标题", "小芽")
+            .unwrap();
+        assert_eq!(manual_after.title, "我的专属对话");
+
+        let pinned = db.set_pinned(&conv.id, true).unwrap();
+        assert!(pinned.pinned);
+        let listed = db.list_conversations().unwrap();
+        assert_eq!(listed[0].id, conv.id);
+        assert_eq!(listed.len(), 2);
+        assert!(db.get_conversation("missing").unwrap().is_none());
+        assert!(matches!(
+            db.rename_conversation(&conv.id, "   "),
+            Err(StorageError::Database(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fts_matches_and_cascades_on_delete() {
+        let dir = temp_dir("fts");
+        let db = ChatDb::open(&dir).unwrap();
+        let a = db.create_conversation("default", "小芽", "你好").unwrap();
+        let b = db.create_conversation("default", "小芽", "你好").unwrap();
+        db.add_user_message(&a.id, "周末想去杭州西湖边散步", "小芽")
+            .unwrap();
+        db.add_user_message(&b.id, "帮我写一份 Rust 项目清单", "小芽")
+            .unwrap();
+
+        assert_eq!(db.search_conversations("西湖").unwrap(), vec![a.id.clone()]);
+        assert_eq!(db.search_conversations("Rust").unwrap(), vec![b.id.clone()]);
+        assert_eq!(
+            db.search_conversations("杭州西湖边").unwrap(),
+            vec![a.id.clone()]
+        );
+        assert!(db
+            .search_conversations("不存在的关键词")
+            .unwrap()
+            .is_empty());
+        assert!(db.search_conversations("   ").unwrap().is_empty());
+
+        db.rename_conversation(&b.id, "杭州周末计划").unwrap();
+        let title_hits = db.search_conversations("周末").unwrap();
+        assert_eq!(title_hits.len(), 2);
+        assert!(title_hits.contains(&a.id));
+        assert!(title_hits.contains(&b.id));
+        assert_eq!(
+            db.search_conversations("杭州周末计划").unwrap(),
+            vec![b.id.clone()]
+        );
+
+        assert!(db.delete_conversation(&a.id).unwrap());
+        assert!(db.messages(&a.id).unwrap().is_empty());
+        assert!(db.search_conversations("西湖").unwrap().is_empty());
+        let fts_rows: i64 = db
+            .conn()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM messages_fts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(fts_rows, 2);
+        assert_eq!(db.count_user_messages("default").unwrap(), 1);
+
+        let c = db.create_conversation("default", "小芽", "你好").unwrap();
+        db.add_user_message(&c.id, "周末去公园玩", "小芽").unwrap();
+        assert_eq!(db.search_conversations("公园").unwrap(), vec![c.id.clone()]);
+        assert_eq!(
+            db.search_conversations("去公园").unwrap(),
+            vec![c.id.clone()]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_returns_all_agents_ordered_by_pinned_then_updated() {
+        let dir = temp_dir("all-agents");
+        let db = ChatDb::open(&dir).unwrap();
+        let a = db.create_conversation("default", "小芽", "你好").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let b = db.create_conversation("xiaoman", "小满", "你好").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let c = db.create_conversation("xiaoman", "小满", "你好").unwrap();
+        assert_eq!(a.agent_name, "小芽");
+        assert_eq!(b.agent_name, "小满");
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        db.add_user_message(&a.id, "小芽这边的新消息", "小芽")
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        db.add_user_message(&c.id, "小满最新一条", "小满").unwrap();
+
+        let list = db.list_conversations().unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].id, c.id);
+        assert_eq!(list[1].id, a.id);
+        assert_eq!(list[2].id, b.id);
+        assert!(list.iter().any(|item| item.agent_id == "default"));
+        assert!(list.iter().any(|item| item.agent_id == "xiaoman"));
+
+        db.set_pinned(&b.id, true).unwrap();
+        let pinned_first = db.list_conversations().unwrap();
+        assert_eq!(pinned_first[0].id, b.id);
+        assert_eq!(pinned_first.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_crosses_agents_for_short_words_and_partner_names() {
+        let dir = temp_dir("cross-search");
+        let db = ChatDb::open(&dir).unwrap();
+        let a = db.create_conversation("default", "小芽", "你好").unwrap();
+        let b = db.create_conversation("xiaoman", "小满", "你好").unwrap();
+        db.add_user_message(&a.id, "今天天气不错", "小芽").unwrap();
+        db.add_user_message(&b.id, "帮我看看代码", "小满").unwrap();
+
+        assert_eq!(db.search_conversations("小满").unwrap(), vec![b.id.clone()]);
+        assert_eq!(db.search_conversations("小芽").unwrap(), vec![a.id.clone()]);
+        assert_eq!(db.search_conversations("代码").unwrap(), vec![b.id.clone()]);
+        assert_eq!(db.search_conversations("天气").unwrap(), vec![a.id.clone()]);
+        assert_eq!(
+            db.search_conversations("帮我看看").unwrap(),
+            vec![b.id.clone()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn title_and_preview_truncate_by_chars() {
+        assert_eq!(auto_title("   \n  "), "新对话");
+        let exact = "字".repeat(14);
+        assert_eq!(auto_title(&exact), exact);
+        let over = "字".repeat(15);
+        assert_eq!(auto_title(&over), format!("{}…", "字".repeat(14)));
+        let p = preview_text(&"字".repeat(45));
+        assert_eq!(p.chars().count(), 41);
+        assert!(p.ends_with('…'));
+    }
+}

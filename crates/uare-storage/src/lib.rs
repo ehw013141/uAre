@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod bootstrap;
 pub mod config;
+pub mod db;
 pub mod paths;
 pub mod vault;
 
@@ -38,6 +39,14 @@ pub enum StorageError {
     UnknownPreset(String),
     #[error("{0}")]
     Provider(String),
+    #[error("{0}")]
+    Database(String),
+}
+
+impl From<rusqlite::Error> for StorageError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Database(format!("本地数据库出错：{err}"))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

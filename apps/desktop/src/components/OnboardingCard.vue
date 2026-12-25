@@ -1,33 +1,9 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { api, errorText, type BootstrapState, type ProviderInput } from "../api";
+import { providerPresets as presets } from "../constants/providers";
 
 const emit = defineEmits<{ connected: [state: BootstrapState] }>();
-
-interface PresetOption {
-  id: string;
-  label: string;
-  base_url: string;
-  model: string;
-}
-
-const presets: PresetOption[] = [
-  { id: "deepseek", label: "DeepSeek", base_url: "https://api.deepseek.com", model: "deepseek-flash" },
-  {
-    id: "ark",
-    label: "火山方舟",
-    base_url: "https://ark.cn-beijing.volces.com/api/v3",
-    model: "doubao-seed-1-6-250615",
-  },
-  {
-    id: "siliconflow",
-    label: "硅基流动",
-    base_url: "https://api.siliconflow.cn/v1",
-    model: "deepseek-ai/DeepSeek-V3",
-  },
-  { id: "openai", label: "OpenAI", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
-  { id: "custom", label: "自定义", base_url: "", model: "" },
-];
 
 const presetId = ref("deepseek");
 const baseUrl = ref(presets[0].base_url);

@@ -1,0 +1,146 @@
+use std::fs;
+use std::path::Path;
+
+use crate::EngineError;
+
+pub const ONBOARDING_THRESHOLD: i64 = 3;
+
+pub fn completes_onboarding(agent_id: &str, completed: bool, prior_user_count: i64) -> bool {
+    agent_id == "default" && !completed && prior_user_count + 1 >= ONBOARDING_THRESHOLD
+}
+
+fn safe_agent_id(agent_id: &str) -> bool {
+    !agent_id.is_empty()
+        && !agent_id.contains('/')
+        && !agent_id.contains('\\')
+        && !agent_id.contains("..")
+}
+
+fn read_optional(path: &Path) -> String {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+pub fn build_system_prompt(
+    data_dir: &Path,
+    agent_id: &str,
+    onboarding_completed: bool,
+    user_message_count: i64,
+) -> Result<String, EngineError> {
+    if !safe_agent_id(agent_id) {
+        return Err(EngineError::Prompt("伙伴标识不合法。".to_string()));
+    }
+    let root = data_dir.join("agents").join(agent_id);
+    let soul = fs::read_to_string(root.join("SOUL.md"))
+        .map_err(|_| EngineError::Prompt("没有找到这位伙伴的人格设定文件。".to_string()))?
+        .trim()
+        .to_string();
+    if soul.is_empty() {
+        return Err(EngineError::Prompt(
+            "这位伙伴的人格设定是空的。".to_string(),
+        ));
+    }
+
+    let mut sections = vec![soul];
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    sections.push(format!("# 当前日期\n\n今天是 {today}。"));
+    let memory = read_optional(&root.join("MEMORY.md"));
+    if !memory.is_empty() {
+        sections.push(format!(
+            "# 长期记忆\n\n以下内容供你自然参考，不要逐条复述：\n\n{memory}"
+        ));
+    }
+
+    if agent_id == "default" && !onboarding_completed && user_message_count < ONBOARDING_THRESHOLD {
+        let onboarding = read_optional(&root.join("onboarding.md"));
+        if !onboarding.is_empty() {
+            sections.push(format!("# 新手引导（当前阶段有效）\n\n{onboarding}"));
+        }
+    }
+
+    Ok(sections.join("\n\n---\n\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "uare-prompt-{}-{}-{}",
+            name,
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("agents/default")).unwrap();
+        fs::write(dir.join("agents/default/SOUL.md"), "我是小芽").unwrap();
+        fs::write(dir.join("agents/default/MEMORY.md"), "对方喜欢简短回复").unwrap();
+        fs::write(dir.join("agents/default/onboarding.md"), "第一轮问候").unwrap();
+        dir
+    }
+
+    #[test]
+    fn includes_soul_memory_and_onboarding_for_first_three_messages() {
+        let dir = temp_dir("onboarding");
+        let prompt = build_system_prompt(&dir, "default", false, 0).unwrap();
+        assert!(prompt.contains("我是小芽"));
+        assert!(prompt.contains("对方喜欢简短回复"));
+        assert!(prompt.contains("第一轮问候"));
+
+        let third = build_system_prompt(&dir, "default", false, 2).unwrap();
+        assert!(third.contains("第一轮问候"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn third_message_marks_completed_and_stops_injecting() {
+        let dir = temp_dir("complete");
+        let mut completed = false;
+        for round in 0..3 {
+            let prompt = build_system_prompt(&dir, "default", completed, round).unwrap();
+            assert!(prompt.contains("第一轮问候"), "round {round} should inject");
+            if completes_onboarding("default", completed, round) {
+                completed = true;
+            }
+        }
+        assert!(completed);
+        let after = build_system_prompt(&dir, "default", completed, 3).unwrap();
+        assert!(!after.contains("第一轮问候"));
+        assert!(!completes_onboarding("default", completed, 3));
+        assert!(!completes_onboarding("xiaoman", false, 10));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn onboarding_retires_after_threshold_or_when_completed() {
+        let dir = temp_dir("retire");
+        let after_three = build_system_prompt(&dir, "default", false, 3).unwrap();
+        assert!(!after_three.contains("第一轮问候"));
+        assert!(after_three.contains("我是小芽"));
+
+        let completed = build_system_prompt(&dir, "default", true, 0).unwrap();
+        assert!(!completed.contains("第一轮问候"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_default_agent_never_gets_onboarding() {
+        let dir = temp_dir("xiaoman");
+        fs::create_dir_all(dir.join("agents/xiaoman")).unwrap();
+        fs::write(dir.join("agents/xiaoman/SOUL.md"), "我是小满").unwrap();
+        fs::write(dir.join("agents/xiaoman/onboarding.md"), "不该出现").unwrap();
+        let prompt = build_system_prompt(&dir, "xiaoman", false, 0).unwrap();
+        assert!(prompt.contains("我是小满"));
+        assert!(!prompt.contains("不该出现"));
+        assert!(build_system_prompt(&dir, "../evil", false, 0).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

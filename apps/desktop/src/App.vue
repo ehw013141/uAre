@@ -58,17 +58,6 @@ async function onConnected(state: BootstrapState) {
   }
 }
 
-async function onSwitchAgent(agentId: string) {
-  try {
-    const next = await api.switchAgent(agentId);
-    active.value = next;
-    if (boot.value) boot.value.active_agent_id = next.id;
-    showToast(`已切换为「${next.name}」`);
-  } catch (err) {
-    showToast(errorText(err));
-  }
-}
-
 function onPreferences(payload: {
   reasoning_effort: ReasoningEffort;
   notifications: NotificationsConfig;
@@ -112,7 +101,6 @@ onMounted(init);
       :presets="presets"
       :provider="boot.provider"
       :notifications="boot.notifications"
-      @switch-agent="onSwitchAgent"
       @preferences-updated="onPreferences"
       @toast="showToast"
     />
