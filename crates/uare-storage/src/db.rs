@@ -22,6 +22,7 @@ pub struct Conversation {
     pub pinned: bool,
     pub created_at: i64,
     pub updated_at: i64,
+    pub unread_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -82,6 +83,7 @@ fn map_conversation(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         pinned: row.get::<_, i64>(5)? != 0,
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
+        unread_count: row.get(8)?,
     })
 }
 
@@ -104,7 +106,8 @@ CREATE TABLE IF NOT EXISTS conversations (
     last_message_preview TEXT NOT NULL,
     pinned INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    unread_count INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -134,7 +137,22 @@ END;
 "#;
 
 const CONVERSATION_COLUMNS: &str =
-    "id, agent_id, agent_name, title, last_message_preview, pinned, created_at, updated_at";
+    "id, agent_id, agent_name, title, last_message_preview, pinned, created_at, updated_at, unread_count";
+
+fn migrate_unread_count(conn: &Connection) -> Result<(), StorageError> {
+    let has_column: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('conversations') WHERE name = 'unread_count'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_column == 0 {
+        conn.execute(
+            "ALTER TABLE conversations ADD COLUMN unread_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
 
 fn migrate_agent_name(conn: &Connection) -> Result<(), StorageError> {
     let has_column: i64 = conn.query_row(
@@ -179,6 +197,7 @@ impl ChatDb {
         )?;
         conn.execute_batch(SCHEMA)?;
         migrate_agent_name(&conn)?;
+        migrate_unread_count(&conn)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(conn)),
             path,
@@ -213,6 +232,7 @@ impl ChatDb {
             pinned: false,
             created_at: now,
             updated_at: now,
+            unread_count: 0,
         };
         tx.execute(
             "INSERT INTO conversations (id, agent_id, agent_name, title, last_message_preview, pinned, created_at, updated_at)
@@ -379,7 +399,8 @@ impl ChatDb {
         &self,
         conversation_id: &str,
         content: &str,
-    ) -> Result<(Message, Conversation), StorageError> {
+        increment_unread: bool,
+    ) -> Result<(Message, Conversation, i64), StorageError> {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
         let mut conv = Self::require_conversation(&tx, conversation_id)?;
@@ -391,15 +412,18 @@ impl ChatDb {
         )?;
         let message_id = tx.last_insert_rowid();
         let preview = preview_text(content);
+        let bump = i64::from(increment_unread);
         tx.execute(
             "UPDATE conversations
-             SET last_message_preview = ?1, updated_at = ?2
-             WHERE id = ?3",
-            params![preview, now, conversation_id],
+             SET last_message_preview = ?1, updated_at = ?2, unread_count = unread_count + ?3
+             WHERE id = ?4",
+            params![preview, now, bump, conversation_id],
         )?;
+        let total_unread = Self::sum_unread(&tx)?;
         tx.commit()?;
         conv.last_message_preview = preview;
         conv.updated_at = now;
+        conv.unread_count += bump;
         Ok((
             Message {
                 id: message_id,
@@ -409,7 +433,33 @@ impl ChatDb {
                 created_at: now,
             },
             conv,
+            total_unread,
         ))
+    }
+
+    fn sum_unread(conn: &Connection) -> Result<i64, StorageError> {
+        Ok(conn.query_row(
+            "SELECT COALESCE(SUM(unread_count), 0) FROM conversations",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn clear_unread(&self, conversation_id: &str) -> Result<i64, StorageError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE conversations SET unread_count = 0 WHERE id = ?1",
+            params![conversation_id],
+        )?;
+        let total_unread = Self::sum_unread(&tx)?;
+        tx.commit()?;
+        Ok(total_unread)
+    }
+
+    pub fn total_unread_count(&self) -> Result<i64, StorageError> {
+        let conn = self.conn()?;
+        Self::sum_unread(&conn)
     }
 
     pub fn last_user_message(
@@ -570,8 +620,8 @@ mod tests {
         assert_eq!(updated.title.chars().count(), 15);
         assert!(!updated.last_message_preview.contains('\n'));
 
-        let (_, after_reply) = db
-            .add_assistant_message(&conv.id, "第一天去古镇，第二天去爬山。")
+        let (_, after_reply, _) = db
+            .add_assistant_message(&conv.id, "第一天去古镇，第二天去爬山。", false)
             .unwrap();
         assert_eq!(
             after_reply.last_message_preview,
@@ -718,5 +768,109 @@ mod tests {
         let p = preview_text(&"字".repeat(45));
         assert_eq!(p.chars().count(), 41);
         assert!(p.ends_with('…'));
+    }
+
+    #[test]
+    fn legacy_database_gains_unread_count_with_idempotent_migration() {
+        let dir = temp_dir("unread-migration");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let path = data.join("chat.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversations (
+                    id TEXT PRIMARY KEY,
+                    agent_id TEXT NOT NULL,
+                    agent_name TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    last_message_preview TEXT NOT NULL,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                INSERT INTO conversations (id, agent_id, agent_name, title, last_message_preview, pinned, created_at, updated_at)
+                VALUES ('legacy', 'default', '小芽', '老对话', '你好', 0, 1, 1);",
+            )
+            .unwrap();
+        }
+
+        let db = ChatDb::open(&dir).unwrap();
+        let conv = db.get_conversation("legacy").unwrap().unwrap();
+        assert_eq!(conv.unread_count, 0);
+        assert_eq!(db.total_unread_count().unwrap(), 0);
+        drop(db);
+
+        let reopened = ChatDb::open(&dir).unwrap();
+        let again = reopened.get_conversation("legacy").unwrap().unwrap();
+        assert_eq!(again.unread_count, 0);
+        let columns: i64 = reopened
+            .conn()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('conversations') WHERE name = 'unread_count'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn assistant_reply_unread_transaction_accumulates_and_reconciles() {
+        let dir = temp_dir("unread-tx");
+        let db = ChatDb::open(&dir).unwrap();
+        let a = db.create_conversation("default", "小芽", "你好").unwrap();
+        let b = db.create_conversation("default", "小芽", "你好").unwrap();
+        assert_eq!(a.unread_count, 0);
+
+        let (msg, conv_a, total) = db.add_assistant_message(&a.id, "后台回复一", true).unwrap();
+        assert_eq!(msg.role, "assistant");
+        assert_eq!(conv_a.unread_count, 1);
+        assert_eq!(conv_a.last_message_preview, "后台回复一");
+        assert_eq!(total, 1);
+
+        let (_, conv_a, total) = db.add_assistant_message(&a.id, "后台回复二", true).unwrap();
+        assert_eq!(conv_a.unread_count, 2);
+        assert_eq!(total, 2);
+
+        let (_, conv_b, total) = db.add_assistant_message(&b.id, "前台回复", false).unwrap();
+        assert_eq!(conv_b.unread_count, 0);
+        assert_eq!(total, 2);
+        assert_eq!(db.total_unread_count().unwrap(), 2);
+        assert_eq!(db.get_conversation(&a.id).unwrap().unwrap().unread_count, 2);
+        assert_eq!(db.messages(&a.id).unwrap().len(), 3);
+
+        let remaining = db.clear_unread(&a.id).unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(db.get_conversation(&a.id).unwrap().unwrap().unread_count, 0);
+        assert_eq!(db.total_unread_count().unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_unread_conversation_lowers_total_unread() {
+        let dir = temp_dir("unread-delete");
+        let db = ChatDb::open(&dir).unwrap();
+        let a = db.create_conversation("default", "小芽", "你好").unwrap();
+        let b = db.create_conversation("default", "小芽", "你好").unwrap();
+        db.add_assistant_message(&a.id, "未读一", true).unwrap();
+        db.add_assistant_message(&b.id, "未读二", true).unwrap();
+        db.add_assistant_message(&b.id, "未读三", true).unwrap();
+        assert_eq!(db.total_unread_count().unwrap(), 3);
+
+        assert!(db.delete_conversation(&b.id).unwrap());
+        assert_eq!(db.total_unread_count().unwrap(), 1);
+        assert!(db.get_conversation(&b.id).unwrap().is_none());
+        assert_eq!(db.get_conversation(&a.id).unwrap().unwrap().unread_count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

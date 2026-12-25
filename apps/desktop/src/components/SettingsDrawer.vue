@@ -159,7 +159,7 @@ async function openDataDir() {
 }
 
 const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string }[] = [
-  { key: "sound_enabled", label: "提示音", hint: "后台收到消息时轻轻响一声" },
+  { key: "sound_enabled", label: "提示音", hint: "收到回复时播放提示音" },
   { key: "flash_enabled", label: "闪烁提醒", hint: "任务栏图标闪一闪" },
   { key: "toast_enabled", label: "系统弹窗", hint: "重要事项和待确认的事弹窗提醒" },
 ];

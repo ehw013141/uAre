@@ -26,8 +26,8 @@ uAre 是一个**本地优先、单窗轻量、可携带**的桌面 AI 伙伴：
 - 不建 `uare-cards` / `uare-extension` 等未到阶段的空壳 crate（`uare-engine` 已于 Phase 1B-1 按批准范围建立）。
 - Phase 1A 只用 TOML + 文件目录；Phase 1B-1 起对话数据使用 `uare-storage/src/db.rs` 的本地 SQLite（`<data_dir>/data/chat.db`）。
 - 不做 LLM 流式对话循环、多轮上下文管理、思维链清洗（Phase 1A 红线；Phase 1B-1 已按批准范围接入）。
-- 不做真实音效播放、托盘闪烁、系统弹窗（Phase 1B 接入；Phase 1A 只持久化开关）。
-- 不引入 MCP、插件市场、PNG 卡片渲染、全局热键、多窗口工作台。
+- 不做系统 Toast 弹窗（`toast_enabled` 仅维持配置持久化，留待 v0.2 审批与提醒）；音效与任务栏闪烁已于 Phase 1B-2A 按批准范围接入。
+- 不引入 MCP、插件市场、PNG 卡片渲染、多窗口工作台；全局热键仅限 Phase 1B-2A 批准的 `Alt+Space` 主窗呼出/隐藏（决策记录见 §10）。
 - 不引入第二套 UI 组件库，前端只允许 Vue 3 + Tailwind CSS。
 - 不在配置或界面暴露 `temperature` 及类似采样参数。
 - 不在 `config.toml`、日志、`localStorage`、IPC 返回值中出现明文 `api_key`。
@@ -45,15 +45,17 @@ uAre 是一个**本地优先、单窗轻量、可携带**的桌面 AI 伙伴：
 
 ```
 apps/desktop             Tauri 2 + Vue 3 + TypeScript + Tailwind CSS
-  src/                   两个最小视图：首次唤醒卡片 / 极简单窗聊天
-  src-tauri/             IPC 桥接（6 个命令），不承载业务逻辑
+  src/                   首次唤醒卡片 / 极简单窗聊天（ChatShell 编排 + SidebarList + MessageStream）
+  src/composables/       useChatRuntime（全局流事件路由、未读与代次门禁）
+  src/utils/             sound（Web Audio 轻提示音）
+  src-tauri/             lib.rs 启动与挂载 / runtime.rs 并发任务表与可见性状态机 / tray.rs 托盘、热键、闪烁 / commands.rs IPC 命令
 crates/uare-storage      纯 Rust 能力层
   paths.rs               %APPDATA%\uAre 与 portable.flag 双模式
   bootstrap.rs           rust-embed 首次启动幂等展开（缺失才补齐）
   config.rs              config.toml 强类型读写，拒绝明文密钥
   agents.rs              伙伴资料卡、官方模板列举、按需实例化与切换
   vault.rs               Windows Credential Manager 封装
-  db.rs                  SQLite（WAL）多会话、消息与 FTS5 检索
+  db.rs                  SQLite（WAL）多会话、消息、未读计数与 FTS5 检索
 crates/uare-engine       纯 Rust 对话能力层（零 UI 依赖）
   prompt.rs              系统提示词组装与一次性新手引导退场
   sanitizer.rs           双路隐藏思维链流式清洗状态机
@@ -95,8 +97,10 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 ## 8. 阶段
 
 - **Phase 1A**：仓库骨架、双底模、路径与配置、凭据隔离、6 个 IPC、两个最小视图。
-- **Phase 1B-1（当前）**：多会话 SQLite 存储与 FTS5 检索、`uare-engine` 流式对话、双路隐藏思维链清洗、思考深度映射与 400 自动降级、毫秒打断、大白话报错、630×640 双栏主界面与 420×640 侧栏收折。
-- **Phase 1B 其余**：声音/闪烁/弹窗真实触发。
+- **Phase 1B-1**：多会话 SQLite 存储与 FTS5 检索、`uare-engine` 流式对话、双路隐藏思维链清洗、思考深度映射与 400 自动降级、毫秒打断、大白话报错、630×640 双栏主界面与 420×640 侧栏收折。
+- **Phase 1B-2A（当前）**：结构拆分、多会话后台并发（上限 4）、全局 `uare://stream` 事件路由、`unread_count` 未读角标、托盘常驻与红点、`Alt+Space` 热键、任务栏闪烁与 Web Audio 轻提示音。
+- **Phase 1B-2B**：贴图、文件多模态、记忆抽取与「TA 记住的事」抽屉。
+- **Phase 1B 其余**：Windows Toast 弹窗真实触发。
 - **v0.2+**：记忆、技能、卡片等扩展，均须先过本宪法红线审查。
 
 ## 9. 变更纪律
@@ -104,3 +108,7 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - 先核查现状，再增量修改；不覆盖用户文件，不顺手重排目录。
 - 任何新增顶层目录或 crate，必须先更新本文并说明阶段归属。
 - 每次改动以真实命令输出为准：`cargo fmt --check`、`cargo check`、`cargo test`、前端 `typecheck` / `build`、Tauri 本地验证。
+
+## 10. 决策记录
+
+- Phase 1B-2A（TASK-UARE-003）：按批准范围接入托盘常驻、任务栏闪烁与单一全局热键 `Alt+Space`（主窗显示/隐藏切换），不构成多窗口工作台；数据库 `conversations` 增加 `unread_count`（幂等迁移默认 0）；关闭按钮改为隐藏到托盘。

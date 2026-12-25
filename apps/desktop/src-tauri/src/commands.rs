@@ -1,0 +1,785 @@
+use std::process::Command;
+use std::time::Duration;
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use uare_engine::prompt::{build_system_prompt, completes_onboarding};
+use uare_engine::{stream_chat, ChatMessage, ChatRequest, EngineEvent, ErrorAction, ErrorGraceful};
+use uare_storage::agents::{
+    instantiate_preset, list_presets, read_active_agent, read_agent,
+    switch_agent as storage_switch_agent,
+};
+use uare_storage::db::{ChatDb, Conversation, Message};
+use uare_storage::{
+    bootstrap_app, load_config, save_config, test_and_save_provider as storage_test_and_save,
+    update_preferences as storage_update_preferences, vault, AgentMeta, AppPaths, Config,
+    NotificationsConfig, ProviderConfig, ProviderInput, ReasoningEffort, StorageError,
+};
+
+use crate::runtime::{
+    now_ms, CompletionNotice, GenerationPhase, ReserveError, RuntimeSnapshot, StreamEvent,
+};
+use crate::tray;
+
+const STREAM_EVENT: &str = "uare://stream";
+const UNREAD_CLEARED_EVENT: &str = "uare://unread_cleared";
+const NOTIFY_SOUND_EVENT: &str = "uare://notify_sound";
+const DEEP_THINKING_DELAY: Duration = Duration::from_secs(10);
+
+fn msg(err: StorageError) -> String {
+    match err {
+        StorageError::TomlDe(_) => "配置文件格式有误，请检查后再试。".to_string(),
+        StorageError::Io(_) => "读写本地文件时出了点问题，请稍后再试。".to_string(),
+        StorageError::Keyring(_) => "保存访问密钥时出了点问题，请稍后再试。".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn graceful(err: StorageError) -> ErrorGraceful {
+    ErrorGraceful {
+        message: msg(err),
+        action: ErrorAction::Retry,
+    }
+}
+
+fn busy() -> ErrorGraceful {
+    ErrorGraceful {
+        message: "上一条还在回复中，先点停止或稍等一会儿。".to_string(),
+        action: ErrorAction::Retry,
+    }
+}
+
+fn too_many() -> ErrorGraceful {
+    ErrorGraceful {
+        message: "同时进行的对话有点多，等一条完成再发吧".to_string(),
+        action: ErrorAction::Retry,
+    }
+}
+
+fn missing_conversation() -> ErrorGraceful {
+    ErrorGraceful {
+        message: "找不到这个对话，可能已经被删除了。".to_string(),
+        action: ErrorAction::Retry,
+    }
+}
+
+#[derive(Serialize)]
+pub struct BootstrapState {
+    initialized: bool,
+    has_api_key: bool,
+    data_dir: String,
+    is_portable: bool,
+    active_agent_id: String,
+    provider: ProviderConfig,
+    notifications: NotificationsConfig,
+}
+
+#[derive(Serialize)]
+pub struct AgentAndPresets {
+    active: AgentMeta,
+    presets: Vec<AgentMeta>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct SendAck {
+    conversation_id: String,
+    generation_id: u64,
+    conversation: Option<Conversation>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct UnreadClearedPayload {
+    pub conversation_id: String,
+    pub total_unread: i64,
+}
+
+#[derive(Clone, Serialize)]
+struct NotifySoundPayload {
+    conversation_id: String,
+}
+
+struct PreparedGeneration {
+    conversation_id: String,
+    generation_id: u64,
+    request: ChatRequest,
+    flash_enabled: bool,
+    sound_enabled: bool,
+}
+
+pub(crate) fn emit_stream(app: &AppHandle, event: StreamEvent) {
+    let _ = app.emit(STREAM_EVENT, event);
+}
+
+fn emit_unread_cleared(app: &AppHandle, conversation_id: &str, total_unread: i64) {
+    let _ = app.emit(
+        UNREAD_CLEARED_EVENT,
+        UnreadClearedPayload {
+            conversation_id: conversation_id.to_string(),
+            total_unread,
+        },
+    );
+}
+
+#[tauri::command]
+pub fn get_bootstrap_state() -> Result<BootstrapState, String> {
+    let (paths, _report, cfg) = bootstrap_app().map_err(msg)?;
+    let initialized =
+        paths.config_file().is_file() && paths.data_dir.join("agents/default/agent.toml").is_file();
+    Ok(BootstrapState {
+        initialized,
+        has_api_key: vault::has_api_key(),
+        data_dir: paths.data_dir.display().to_string(),
+        is_portable: paths.is_portable,
+        active_agent_id: cfg.active.agent_id.clone(),
+        provider: cfg.provider,
+        notifications: cfg.notifications,
+    })
+}
+
+#[tauri::command]
+pub async fn test_and_save_provider(input: ProviderInput) -> Result<ProviderConfig, String> {
+    let paths = AppPaths::resolve();
+    storage_test_and_save(&paths.data_dir, input)
+        .await
+        .map_err(msg)
+}
+
+#[tauri::command]
+pub fn update_preferences(
+    reasoning_effort: ReasoningEffort,
+    notifications: NotificationsConfig,
+) -> Result<Config, String> {
+    let paths = AppPaths::resolve();
+    storage_update_preferences(&paths.data_dir, reasoning_effort, notifications).map_err(msg)
+}
+
+#[tauri::command]
+pub fn get_active_agent_and_presets() -> Result<AgentAndPresets, String> {
+    let paths = AppPaths::resolve();
+    let cfg = load_config(&paths.data_dir).map_err(msg)?;
+    let active = read_active_agent(&paths.data_dir, &cfg.active.agent_id).map_err(msg)?;
+    let presets = list_presets().map_err(msg)?;
+    Ok(AgentAndPresets { active, presets })
+}
+
+#[tauri::command]
+pub fn switch_agent(agent_id: String) -> Result<AgentMeta, String> {
+    let paths = AppPaths::resolve();
+    storage_switch_agent(&paths.data_dir, &agent_id).map_err(msg)
+}
+
+#[tauri::command]
+pub fn open_data_dir() -> Result<String, String> {
+    let paths = AppPaths::resolve();
+    paths.ensure_data_dir().map_err(msg)?;
+    let dir = paths.data_dir.clone();
+
+    #[cfg(target_os = "windows")]
+    let spawn = Command::new("explorer").arg(&dir).spawn();
+    #[cfg(target_os = "macos")]
+    let spawn = Command::new("open").arg(&dir).spawn();
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let spawn = Command::new("xdg-open").arg(&dir).spawn();
+
+    spawn.map_err(|_| "没能打开数据文件夹，请稍后再试。".to_string())?;
+    Ok(dir.display().to_string())
+}
+
+#[tauri::command]
+pub fn list_conversations(state: State<'_, crate::AppState>) -> Result<Vec<Conversation>, String> {
+    state.db.list_conversations().map_err(msg)
+}
+
+#[tauri::command]
+pub fn create_conversation(
+    state: State<'_, crate::AppState>,
+    agent_id: Option<String>,
+) -> Result<Conversation, String> {
+    let paths = AppPaths::resolve();
+    let cfg = load_config(&paths.data_dir).map_err(msg)?;
+    let target = agent_id.unwrap_or_else(|| cfg.active.agent_id.clone());
+    instantiate_preset(&paths.data_dir, &target).map_err(msg)?;
+    let agent = read_agent(&paths.data_dir, &target).map_err(msg)?;
+    let conversation = state
+        .db
+        .create_conversation(&agent.id, &agent.name, &agent.greeting)
+        .map_err(msg)?;
+    if cfg.active.agent_id != agent.id {
+        let mut next = cfg;
+        next.active.agent_id = agent.id.clone();
+        let _ = save_config(&paths.data_dir, &next);
+    }
+    Ok(conversation)
+}
+
+#[tauri::command]
+pub fn get_messages(
+    state: State<'_, crate::AppState>,
+    conversation_id: String,
+) -> Result<Vec<Message>, String> {
+    state.db.messages(&conversation_id).map_err(msg)
+}
+
+#[tauri::command]
+pub fn rename_conversation(
+    state: State<'_, crate::AppState>,
+    conversation_id: String,
+    title: String,
+) -> Result<Conversation, String> {
+    state
+        .db
+        .rename_conversation(&conversation_id, &title)
+        .map_err(msg)
+}
+
+#[tauri::command]
+pub fn set_conversation_pinned(
+    state: State<'_, crate::AppState>,
+    conversation_id: String,
+    pinned: bool,
+) -> Result<Conversation, String> {
+    state.db.set_pinned(&conversation_id, pinned).map_err(msg)
+}
+
+#[tauri::command]
+pub fn delete_conversation(
+    app: AppHandle,
+    state: State<'_, crate::AppState>,
+    conversation_id: String,
+) -> Result<bool, String> {
+    state.registry.mark_deleting(&conversation_id);
+    let removed = state
+        .db
+        .delete_conversation(&conversation_id)
+        .map_err(msg)?;
+    let total_unread = state.db.total_unread_count().map_err(msg)?;
+    tray::refresh_tray(&app, total_unread);
+    emit_unread_cleared(&app, &conversation_id, total_unread);
+    Ok(removed)
+}
+
+#[tauri::command]
+pub fn search_conversations(
+    state: State<'_, crate::AppState>,
+    query: String,
+) -> Result<Vec<String>, String> {
+    state.db.search_conversations(&query).map_err(msg)
+}
+
+#[tauri::command]
+pub fn stop_generation(
+    state: State<'_, crate::AppState>,
+    conversation_id: String,
+) -> Result<(), String> {
+    state.registry.stop(&conversation_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_viewing_conversation(
+    app: AppHandle,
+    state: State<'_, crate::AppState>,
+    conversation_id: Option<String>,
+) -> Result<i64, String> {
+    let actively_viewing = {
+        let mut presence = state.presence.lock().unwrap_or_else(|err| err.into_inner());
+        presence.viewing_conversation_id = conversation_id.clone();
+        match (
+            &conversation_id,
+            presence.window_visible,
+            presence.window_focused,
+        ) {
+            (Some(id), true, true) => Some(id.clone()),
+            _ => None,
+        }
+    };
+    if let Some(id) = actively_viewing {
+        return clear_unread_for(&app, &state.db, &id);
+    }
+    state.db.total_unread_count().map_err(msg)
+}
+
+#[tauri::command]
+pub fn get_runtime_snapshots(state: State<'_, crate::AppState>) -> Vec<RuntimeSnapshot> {
+    state.registry.snapshots()
+}
+
+#[tauri::command]
+pub fn hide_to_tray(app: AppHandle) -> Result<(), String> {
+    tray::hide_main_window(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_sidebar_collapsed(window: WebviewWindow, collapsed: bool) -> Result<(), String> {
+    let target = if collapsed { 420.0 } else { 630.0 };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let current = window
+        .inner_size()
+        .map(|size| size.width as f64 / scale)
+        .unwrap_or(target);
+    let steps = 8;
+    for step in 1..=steps {
+        let progress = step as f64 / steps as f64;
+        let eased = 1.0 - (1.0 - progress) * (1.0 - progress);
+        let width = current + (target - current) * eased;
+        window
+            .set_size(tauri::Size::Logical(tauri::LogicalSize::new(width, 640.0)))
+            .map_err(|_| "调整窗口大小失败，请稍后再试。".to_string())?;
+        if step < steps {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn clear_unread_for(
+    app: &AppHandle,
+    db: &ChatDb,
+    conversation_id: &str,
+) -> Result<i64, String> {
+    let total_unread = db.clear_unread(conversation_id).map_err(msg)?;
+    tray::refresh_tray(app, total_unread);
+    emit_unread_cleared(app, conversation_id, total_unread);
+    Ok(total_unread)
+}
+
+pub(crate) fn clear_viewing_on_focus(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<crate::AppState>();
+    let viewing = {
+        let mut presence = state.presence.lock().unwrap_or_else(|err| err.into_inner());
+        presence.window_focused = true;
+        if presence.window_visible {
+            presence.viewing_conversation_id.clone()
+        } else {
+            None
+        }
+    };
+    if let Some(id) = viewing {
+        clear_unread_for(app, &state.db, &id)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn agent_for_conversation(
+    data_dir: &std::path::Path,
+    conversation: &Conversation,
+) -> Result<AgentMeta, ErrorGraceful> {
+    read_agent(data_dir, &conversation.agent_id).map_err(graceful)
+}
+
+fn prepare_generation(
+    state: &crate::AppState,
+    conversation_id: &str,
+    new_user_text: Option<&str>,
+) -> Result<PreparedGeneration, ErrorGraceful> {
+    if let Some(text) = new_user_text {
+        if text.trim().is_empty() {
+            return Err(ErrorGraceful {
+                message: "说点什么再发送吧。".to_string(),
+                action: ErrorAction::Retry,
+            });
+        }
+    }
+    let paths = AppPaths::resolve();
+    let data_dir = &paths.data_dir;
+    let conversation = state
+        .db
+        .get_conversation(conversation_id)
+        .map_err(graceful)?
+        .ok_or_else(missing_conversation)?;
+    let agent = agent_for_conversation(data_dir, &conversation)?;
+    let cfg = load_config(data_dir).map_err(graceful)?;
+    let api_key = match vault::load_api_key() {
+        Ok(Some(key)) if !key.trim().is_empty() => key,
+        Ok(_) => {
+            return Err(ErrorGraceful {
+                message: "还没有填访问密钥，请先去设置里连接模型服务".to_string(),
+                action: ErrorAction::CheckKey,
+            })
+        }
+        Err(err) => return Err(graceful(err)),
+    };
+    let prior_user_count = state
+        .db
+        .count_user_messages(&conversation.agent_id)
+        .unwrap_or(0);
+
+    let reservation = match state.registry.try_start(conversation_id) {
+        Ok(item) => item,
+        Err(ReserveError::SameConversation) => return Err(busy()),
+        Err(ReserveError::TooMany) => return Err(too_many()),
+    };
+    let generation_id = reservation.generation_id;
+
+    if let Some(text) = new_user_text {
+        if let Err(err) = state
+            .db
+            .add_user_message(conversation_id, text.trim(), &agent.name)
+        {
+            state.registry.finish(conversation_id, generation_id);
+            return Err(graceful(err));
+        }
+    }
+
+    let system_prompt = match build_system_prompt(
+        data_dir,
+        &agent.id,
+        cfg.active.onboarding_completed,
+        prior_user_count,
+    ) {
+        Ok(prompt) => prompt,
+        Err(err) => {
+            state.registry.finish(conversation_id, generation_id);
+            return Err(ErrorGraceful {
+                message: err.to_string(),
+                action: ErrorAction::Retry,
+            });
+        }
+    };
+
+    if new_user_text.is_some()
+        && completes_onboarding(&agent.id, cfg.active.onboarding_completed, prior_user_count)
+    {
+        let mut next = cfg.clone();
+        next.active.onboarding_completed = true;
+        let _ = save_config(data_dir, &next);
+    }
+
+    let history = match state.db.messages(conversation_id) {
+        Ok(items) => items,
+        Err(err) => {
+            state.registry.finish(conversation_id, generation_id);
+            return Err(graceful(err));
+        }
+    };
+    let mut messages = vec![ChatMessage {
+        role: "system".to_string(),
+        content: system_prompt,
+    }];
+    for item in history {
+        if item.role != "user" && item.role != "assistant" {
+            continue;
+        }
+        messages.push(ChatMessage {
+            role: item.role,
+            content: item.content,
+        });
+    }
+
+    let request = ChatRequest {
+        base_url: cfg.provider.base_url.clone(),
+        model: cfg.provider.model.clone(),
+        api_key,
+        messages,
+        reasoning_effort: cfg.provider.reasoning_effort,
+        cancel: reservation.cancel_token,
+    };
+    Ok(PreparedGeneration {
+        conversation_id: conversation_id.to_string(),
+        generation_id,
+        request,
+        flash_enabled: cfg.notifications.flash_enabled,
+        sound_enabled: cfg.notifications.sound_enabled,
+    })
+}
+
+fn spawn_generation(app: &AppHandle, prepared: PreparedGeneration) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        run_generation_task(handle, prepared).await;
+    });
+}
+
+fn apply_completion_notice(
+    app: &AppHandle,
+    conversation_id: &str,
+    total_unread: i64,
+    notice: CompletionNotice,
+) {
+    tray::refresh_tray(app, total_unread);
+    if notice.flash {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+        }
+    }
+    if notice.sound {
+        let _ = app.emit(
+            NOTIFY_SOUND_EVENT,
+            NotifySoundPayload {
+                conversation_id: conversation_id.to_string(),
+            },
+        );
+    }
+}
+
+async fn run_generation_task(app: AppHandle, prepared: PreparedGeneration) {
+    let (db, registry, presence) = {
+        let state = app.state::<crate::AppState>();
+        (
+            state.db.clone(),
+            state.registry.clone(),
+            state.presence.clone(),
+        )
+    };
+    let PreparedGeneration {
+        conversation_id,
+        generation_id,
+        request,
+        flash_enabled,
+        sound_enabled,
+    } = prepared;
+
+    emit_stream(&app, StreamEvent::started(&conversation_id, generation_id));
+
+    let result = {
+        let mut forward = |event: EngineEvent| {
+            if registry.is_deleting(&conversation_id, generation_id) {
+                return;
+            }
+            match event {
+                EngineEvent::Thinking => {}
+                EngineEvent::Typing => {
+                    if registry.set_phase(&conversation_id, generation_id, GenerationPhase::Typing)
+                    {
+                        emit_stream(
+                            &app,
+                            StreamEvent::phase_changed(
+                                &conversation_id,
+                                generation_id,
+                                GenerationPhase::Typing,
+                            ),
+                        );
+                    }
+                }
+                EngineEvent::Delta(text) => {
+                    if registry.set_phase(&conversation_id, generation_id, GenerationPhase::Typing)
+                    {
+                        emit_stream(
+                            &app,
+                            StreamEvent::phase_changed(
+                                &conversation_id,
+                                generation_id,
+                                GenerationPhase::Typing,
+                            ),
+                        );
+                    }
+                    registry.append_partial(&conversation_id, generation_id, &text);
+                    emit_stream(
+                        &app,
+                        StreamEvent::delta(&conversation_id, generation_id, &text),
+                    );
+                }
+            }
+        };
+        let stream = stream_chat(request, &mut forward);
+        tokio::pin!(stream);
+        let delay = tokio::time::sleep(DEEP_THINKING_DELAY);
+        tokio::pin!(delay);
+        let mut deep_checked = false;
+        loop {
+            tokio::select! {
+                outcome = &mut stream => break outcome,
+                _ = &mut delay, if !deep_checked => {
+                    deep_checked = true;
+                    if registry.advance_to_deep_thinking(&conversation_id, generation_id) {
+                        emit_stream(
+                            &app,
+                            StreamEvent::phase_changed(
+                                &conversation_id,
+                                generation_id,
+                                GenerationPhase::DeepThinking,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    };
+
+    let removed = registry.finish(&conversation_id, generation_id);
+    if removed.map(|entry| entry.deleting).unwrap_or(true) {
+        return;
+    }
+
+    match result {
+        Ok(outcome) if outcome.cancelled => {
+            let content = outcome.content;
+            let saved = if content.is_empty() {
+                Ok(None)
+            } else {
+                db.add_assistant_message(&conversation_id, &content, false)
+                    .map(Some)
+                    .map_err(graceful)
+            };
+            match saved {
+                Ok(Some((message, conversation, total_unread))) => {
+                    emit_stream(
+                        &app,
+                        StreamEvent::aborted(
+                            &conversation_id,
+                            generation_id,
+                            Some(message.id),
+                            &content,
+                            Some(conversation.updated_at),
+                            Some(&conversation.last_message_preview),
+                            Some(conversation.unread_count),
+                            Some(total_unread),
+                        ),
+                    );
+                }
+                Ok(None) => {
+                    emit_stream(
+                        &app,
+                        StreamEvent::aborted(
+                            &conversation_id,
+                            generation_id,
+                            None,
+                            &content,
+                            None,
+                            None,
+                            None,
+                            None,
+                        ),
+                    );
+                }
+                Err(err) => {
+                    emit_stream(
+                        &app,
+                        StreamEvent::failed(&conversation_id, generation_id, err, &content),
+                    );
+                }
+            }
+        }
+        Ok(outcome) => {
+            let notice = presence
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .completion_notice(&conversation_id, flash_enabled, sound_enabled);
+            let saved = if outcome.content.is_empty() {
+                Ok(None)
+            } else {
+                db.add_assistant_message(
+                    &conversation_id,
+                    &outcome.content,
+                    notice.increment_unread,
+                )
+                .map(Some)
+                .map_err(graceful)
+            };
+            match saved {
+                Ok(saved) => {
+                    let (message_id, updated_at, preview, unread_count, total_unread) = match saved
+                    {
+                        Some((message, conversation, total_unread)) => (
+                            Some(message.id),
+                            conversation.updated_at,
+                            conversation.last_message_preview,
+                            conversation.unread_count,
+                            total_unread,
+                        ),
+                        None => {
+                            let total_unread = db.total_unread_count().unwrap_or(0);
+                            let conversation = db.get_conversation(&conversation_id).ok().flatten();
+                            (
+                                None,
+                                conversation
+                                    .as_ref()
+                                    .map(|item| item.updated_at)
+                                    .unwrap_or_else(now_ms),
+                                conversation
+                                    .as_ref()
+                                    .map(|item| item.last_message_preview.clone())
+                                    .unwrap_or_default(),
+                                conversation
+                                    .as_ref()
+                                    .map(|item| item.unread_count)
+                                    .unwrap_or(0),
+                                total_unread,
+                            )
+                        }
+                    };
+                    emit_stream(
+                        &app,
+                        StreamEvent::completed(
+                            &conversation_id,
+                            generation_id,
+                            message_id,
+                            &outcome.content,
+                            updated_at,
+                            &preview,
+                            unread_count,
+                            total_unread,
+                        ),
+                    );
+                    apply_completion_notice(&app, &conversation_id, total_unread, notice);
+                }
+                Err(err) => {
+                    emit_stream(
+                        &app,
+                        StreamEvent::failed(&conversation_id, generation_id, err, &outcome.content),
+                    );
+                }
+            }
+        }
+        Err(failure) => {
+            if !failure.partial.is_empty() {
+                let _ = db.add_assistant_message(&conversation_id, &failure.partial, false);
+            }
+            emit_stream(
+                &app,
+                StreamEvent::failed(
+                    &conversation_id,
+                    generation_id,
+                    failure.graceful,
+                    &failure.partial,
+                ),
+            );
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn send_message(
+    app: AppHandle,
+    state: State<'_, crate::AppState>,
+    conversation_id: String,
+    text: String,
+) -> Result<SendAck, ErrorGraceful> {
+    let prepared = prepare_generation(&state, &conversation_id, Some(&text))?;
+    let generation_id = prepared.generation_id;
+    let conversation = state.db.get_conversation(&conversation_id).ok().flatten();
+    spawn_generation(&app, prepared);
+    Ok(SendAck {
+        conversation_id,
+        generation_id,
+        conversation,
+    })
+}
+
+#[tauri::command]
+pub async fn retry_reply(
+    app: AppHandle,
+    state: State<'_, crate::AppState>,
+    conversation_id: String,
+) -> Result<SendAck, ErrorGraceful> {
+    let last = state
+        .db
+        .last_user_message(&conversation_id)
+        .map_err(graceful)?;
+    if last.is_none() {
+        return Err(ErrorGraceful {
+            message: "这个对话还没有可以重试的消息。".to_string(),
+            action: ErrorAction::Retry,
+        });
+    }
+    let prepared = prepare_generation(&state, &conversation_id, None)?;
+    let generation_id = prepared.generation_id;
+    let conversation = state.db.get_conversation(&conversation_id).ok().flatten();
+    spawn_generation(&app, prepared);
+    Ok(SendAck {
+        conversation_id,
+        generation_id,
+        conversation,
+    })
+}

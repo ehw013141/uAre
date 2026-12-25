@@ -1,4 +1,4 @@
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 
 export type ReasoningEffort = "none" | "low" | "medium" | "high";
 
@@ -55,6 +55,7 @@ export interface Conversation {
   pinned: boolean;
   created_at: number;
   updated_at: number;
+  unread_count: number;
 }
 
 export interface Message {
@@ -65,15 +66,49 @@ export interface Message {
   created_at: number;
 }
 
-export type StreamEvent =
-  | { kind: "thinking" }
-  | { kind: "typing" }
-  | { kind: "delta"; text: string };
+export type GenerationPhase = "thinking" | "deep_thinking" | "typing";
 
-export interface SendResult {
+export type StreamEventKind =
+  | "started"
+  | "phase_changed"
+  | "delta"
+  | "completed"
+  | "aborted"
+  | "failed";
+
+export interface StreamPayload {
+  kind: StreamEventKind;
+  conversation_id: string;
+  generation_id: number;
+  phase?: GenerationPhase;
+  text?: string;
+  message_id?: number;
+  final_content?: string;
+  updated_at?: number;
+  last_message_preview?: string;
+  unread_count?: number;
+  total_unread?: number;
+  error?: GracefulError;
+  partial?: string;
+}
+
+export interface UnreadClearedPayload {
+  conversation_id: string;
+  total_unread: number;
+}
+
+export interface RuntimeSnapshot {
+  conversation_id: string;
+  generation_id: number;
+  phase: GenerationPhase;
+  started_at_ms: number;
+  partial_text: string;
+}
+
+export interface SendAck {
+  conversation_id: string;
+  generation_id: number;
   conversation: Conversation | null;
-  assistant_message: Message | null;
-  cancelled: boolean;
 }
 
 export interface GracefulError {
@@ -119,13 +154,18 @@ export const api = {
     invoke<boolean>("delete_conversation", { conversationId }),
   searchConversations: (query: string) =>
     invoke<string[]>("search_conversations", { query }),
-  sendMessage: (conversationId: string, text: string, onEvent: Channel<StreamEvent>) =>
-    invoke<SendResult>("send_message", { conversationId, text, onEvent }),
-  retryReply: (conversationId: string, onEvent: Channel<StreamEvent>) =>
-    invoke<SendResult>("retry_reply", { conversationId, onEvent }),
-  stopGeneration: () => invoke<void>("stop_generation"),
+  sendMessage: (conversationId: string, text: string) =>
+    invoke<SendAck>("send_message", { conversationId, text }),
+  retryReply: (conversationId: string) =>
+    invoke<SendAck>("retry_reply", { conversationId }),
+  stopGeneration: (conversationId: string) =>
+    invoke<void>("stop_generation", { conversationId }),
   setSidebarCollapsed: (collapsed: boolean) =>
     invoke<void>("set_sidebar_collapsed", { collapsed }),
+  setViewingConversation: (conversationId: string | null) =>
+    invoke<number>("set_viewing_conversation", { conversationId }),
+  runtimeSnapshots: () => invoke<RuntimeSnapshot[]>("get_runtime_snapshots"),
+  hideToTray: () => invoke<void>("hide_to_tray"),
 };
 
 export function errorText(err: unknown): string {
