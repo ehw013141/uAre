@@ -37,6 +37,24 @@ const markdownCache = new Map<string, { raw: string; html: string }>();
 const streamHtml = reactive<Record<string, string>>({});
 let scrollRaf: number | null = null;
 let streamRaf: number | null = null;
+// 底部操作栏「已复制」态：按 message.key 记录，1.5s 后复原
+const copiedKey = ref<string | null>(null);
+const copyTimers = new Map<string, number>();
+
+function clearCopyTimer(key: string) {
+  const timer = copyTimers.get(key);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    copyTimers.delete(key);
+  }
+  if (copiedKey.value === key) copiedKey.value = null;
+}
+
+function clearAllCopyTimers() {
+  for (const timer of copyTimers.values()) window.clearTimeout(timer);
+  copyTimers.clear();
+  copiedKey.value = null;
+}
 
 function onScroll() {
   const el = scrollRef.value;
@@ -114,6 +132,7 @@ watch(
   () => {
     lightbox.value = null;
     markdownCache.clear();
+    clearAllCopyTimers();
     cancelStreamRender();
     syncStreamingHtml();
     lastScrollTop = 0;
@@ -170,6 +189,7 @@ onUnmounted(() => {
     scrollRaf = null;
   }
   cancelStreamRender();
+  clearAllCopyTimers();
 });
 
 async function onContentClick(event: MouseEvent) {
@@ -196,13 +216,30 @@ function livePlaceholder(): string {
   return phaseText(props.phase ?? "thinking") || "正在思考…";
 }
 
-async function copyBubble(content: string) {
+async function copyBubble(content: string, notify = true): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(content);
-    emit("toast", "已复制");
+    if (notify) emit("toast", "已复制");
+    return true;
   } catch {
     emit("toast", "复制没成功，请手动选中复制");
+    return false;
   }
+}
+
+// AI 气泡底部「复制回答」：复用 copyBubble，成功后原地切对勾 + 已复制，1.5s 复原
+async function copyAnswer(message: Bubble) {
+  const ok = await copyBubble(message.content, false);
+  if (!ok) return;
+  clearCopyTimer(message.key);
+  copiedKey.value = message.key;
+  copyTimers.set(
+    message.key,
+    window.setTimeout(() => {
+      copyTimers.delete(message.key);
+      if (copiedKey.value === message.key) copiedKey.value = null;
+    }, 1500),
+  );
 }
 
 function canFork(message: Bubble): boolean {
@@ -255,6 +292,72 @@ defineExpose({ scrollToBottom });
                 {{ livePlaceholder() }}
               </div>
             </div>
+            <div
+              v-if="!message.streaming && (Boolean(message.content.trim()) || canFork(message))"
+              class="mt-0.5 flex items-center gap-1"
+            >
+              <button
+                v-if="message.content.trim()"
+                type="button"
+                class="inline-flex items-center gap-1 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px] leading-[18px] text-muted transition-colors hover:bg-[var(--surface-hover)] hover:text-ink"
+                @click="copyAnswer(message)"
+              >
+                <svg
+                  v-if="copiedKey === message.key"
+                  width="12"
+                  height="12"
+                  viewBox="0 0 12 12"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M2.5 6.3 5 8.8 9.5 3.6" />
+                </svg>
+                <svg
+                  v-else
+                  width="12"
+                  height="12"
+                  viewBox="0 0 12 12"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <rect x="4.2" y="4.2" width="6" height="6" rx="1.2" />
+                  <path d="M8.2 2.2H3.2A1.2 1.2 0 0 0 2 3.4v5" />
+                </svg>
+                {{ copiedKey === message.key ? "已复制" : "复制回答" }}
+              </button>
+              <button
+                v-if="canFork(message)"
+                type="button"
+                class="inline-flex items-center gap-1 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px] leading-[18px] text-muted transition-colors hover:bg-[var(--surface-hover)] hover:text-ink"
+                @click="emit('fork', message.messageId as number)"
+              >
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 12 12"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="3" cy="2.4" r="1.3" />
+                  <circle cx="3" cy="9.6" r="1.3" />
+                  <circle cx="9" cy="2.4" r="1.3" />
+                  <path d="M3 3.7v4.6M9 3.7c0 2-1.4 2.9-3.1 3.5-1.1.4-1.9 1-2.9 1.7" />
+                </svg>
+                创建分支
+              </button>
+            </div>
           </div>
         </template>
         <div
@@ -283,13 +386,6 @@ defineExpose({ scrollToBottom });
             </span>
           </div>
           <span v-if="message.content">{{ message.content }}</span>
-        </div>
-        <div
-          v-if="canFork(message) && message.role === 'assistant'"
-          class="bubble-actions"
-        >
-          <button type="button" class="bubble-action" @click="copyBubble(message.content)">复制</button>
-          <button type="button" class="bubble-action" @click="emit('fork', message.messageId as number)">创建分支</button>
         </div>
       </div>
       <div
