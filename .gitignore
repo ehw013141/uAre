@@ -4,3 +4,5 @@ dist/
 data/
 *.env
 apps/desktop/src-tauri/gen/
+_ai_audit/
+sync_ai_audit.ps1
