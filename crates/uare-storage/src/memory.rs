@@ -435,19 +435,6 @@ pub fn load_doc(data_dir: &Path, agent_id: &str) -> Result<MemoryDoc, StorageErr
     }
 }
 
-fn write_atomic(path: &Path, content: &str) -> Result<(), StorageError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_file_name(format!(".MEMORY-{}.tmp", Uuid::new_v4().simple()));
-    fs::write(&tmp, content.as_bytes())?;
-    if fs::rename(&tmp, path).is_err() {
-        let _ = fs::remove_file(&tmp);
-        fs::write(path, content.as_bytes())?;
-    }
-    Ok(())
-}
-
 fn clean_doc(doc: &MemoryDoc) -> MemoryDoc {
     let clean = |items: &Vec<String>| -> Vec<String> {
         items
@@ -478,7 +465,7 @@ pub fn save_manual(
         )));
     }
     let path = memory_path(data_dir, agent_id)?;
-    write_atomic(&path, &rendered)?;
+    crate::write_atomic(&path, &rendered)?;
     Ok(cleaned)
 }
 
@@ -500,7 +487,7 @@ pub fn apply_and_record(
         return Ok(None);
     }
     let path = memory_path(data_dir, agent_id)?;
-    write_atomic(&path, &result.after)?;
+    crate::write_atomic(&path, &result.after)?;
     let revision = MemoryRevision {
         id: Uuid::new_v4().to_string(),
         agent_id: agent_id.to_string(),
@@ -515,7 +502,7 @@ pub fn apply_and_record(
         created_at: now_ms(),
     };
     if let Err(err) = db.insert_revision(&revision) {
-        let _ = write_atomic(&path, &revision.before_markdown);
+        let _ = crate::write_atomic(&path, &revision.before_markdown);
         return Err(err);
     }
     Ok(Some(revision))
@@ -580,7 +567,7 @@ pub fn undo_revision(
         }
         doc.render()
     };
-    write_atomic(&path, &next_markdown)?;
+    crate::write_atomic(&path, &next_markdown)?;
     db.mark_revision_undone(&revision.id)?;
     revision.undone = true;
     Ok(revision)

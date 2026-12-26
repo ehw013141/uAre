@@ -29,7 +29,10 @@ const emit = defineEmits<{
   toast: [text: string];
 }>();
 
-const runtime = useChatRuntime({ onToast: (text) => emit("toast", text) });
+const runtime = useChatRuntime({
+  onToast: (text) => emit("toast", text),
+  activeAgentId: () => props.active.id,
+});
 const {
   conversations,
   activeId,

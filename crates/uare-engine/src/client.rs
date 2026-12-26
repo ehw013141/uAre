@@ -12,11 +12,16 @@ use tokio_util::sync::CancellationToken;
 use uare_storage::{EngineConfig, ReasoningEffort};
 
 use crate::breaker::CircuitBreaker;
-use crate::budget::{history_len_in_window, window_messages};
+use crate::budget::{
+    estimate_request_tokens, fold_old_tool_outputs, history_len_in_window, window_messages,
+    KEEP_RECENT_TOOL_RESULTS,
+};
 use crate::sanitizer::{StreamPiece, StreamSanitizer};
+use crate::shared_llm_client;
 use crate::tools::tool_definitions;
 
 const TOOL_RESULT_MAX_CHARS: usize = 12_000;
+const MAX_PARALLEL_READ_WAVE: usize = 4;
 const WRAP_UP_PROMPT: &str = "本轮工具调用已停止，不要再调用任何工具。请立刻用自然语言向用户汇报：1. 你已经尝试过的动作；2. 当前卡住的真实原因或报错；3. 下一步请用户拍板的选项。";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -37,6 +42,11 @@ pub struct ToolExecutionResult {
 }
 
 pub trait ToolExecutor: Send + Sync {
+    /// 只读且无需审批的工具返回 true，同轮波次内可并发执行。
+    fn is_parallel_safe(&self, _name: &str) -> bool {
+        false
+    }
+
     fn execute<'a>(
         &'a self,
         call: ToolCallRequest,
@@ -536,10 +546,7 @@ where
     F: FnMut(EngineEvent),
 {
     let url = uare_storage::chat_completions_url(&req.base_url);
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|_| StreamError::from(ErrorGraceful::network()))?;
+    let client = shared_llm_client();
 
     let effort = effort_param(req.reasoning_effort);
     let mut effort_active = effort;
@@ -566,14 +573,22 @@ where
             history_cap,
         );
         let history_kept = history_len_in_window(&windowed);
-        let body = build_body(&req, &windowed, effort_active, tools_active, &extra);
+        let over_budget =
+            estimate_request_tokens(&windowed, &extra) > req.engine.max_context_tokens;
+        let mut turn_extra = if over_budget {
+            fold_old_tool_outputs(&extra, KEEP_RECENT_TOOL_RESULTS)
+        } else {
+            extra.clone()
+        };
+        let body = build_body(&req, &windowed, effort_active, tools_active, &turn_extra);
         let mut has_image_url = body_has_image_url(&body);
-        let mut response = match send_once(&client, &url, &req.api_key, &body, &req.cancel).await? {
+        let mut response = match send_once(client, &url, &req.api_key, &body, &req.cancel).await? {
             Some(response) => response,
             None => return Ok(cancelled_outcome(full_content, saw_thinking)),
         };
         let mut retried_without_effort = false;
         let mut retried_half_history = false;
+        let mut retried_folded_tools = false;
 
         loop {
             let status = response.status();
@@ -588,14 +603,13 @@ where
                 }
                 if tools_active && tools_rejection(&body_text) {
                     tools_active = false;
-                    let retry_body = build_body(&req, &windowed, effort_active, false, &extra);
-                    response =
-                        match send_once(&client, &url, &req.api_key, &retry_body, &req.cancel)
-                            .await?
-                        {
-                            Some(response) => response,
-                            None => return Ok(cancelled_outcome(full_content, saw_thinking)),
-                        };
+                    let retry_body = build_body(&req, &windowed, effort_active, false, &turn_extra);
+                    response = match send_once(client, &url, &req.api_key, &retry_body, &req.cancel)
+                        .await?
+                    {
+                        Some(response) => response,
+                        None => return Ok(cancelled_outcome(full_content, saw_thinking)),
+                    };
                     continue;
                 }
                 if !retried_half_history && history_kept > 0 && context_length_rejection(&body_text)
@@ -608,29 +622,68 @@ where
                         req.engine.max_context_tokens,
                         history_cap,
                     );
-                    let retry_body =
-                        build_body(&req, &retry_window, effort_active, tools_active, &extra);
+                    let retry_extra = if history_cap == Some(0) {
+                        fold_old_tool_outputs(&extra, KEEP_RECENT_TOOL_RESULTS)
+                    } else {
+                        turn_extra.clone()
+                    };
+                    let retry_body = build_body(
+                        &req,
+                        &retry_window,
+                        effort_active,
+                        tools_active,
+                        &retry_extra,
+                    );
                     has_image_url = body_has_image_url(&retry_body);
-                    response =
-                        match send_once(&client, &url, &req.api_key, &retry_body, &req.cancel)
-                            .await?
-                        {
-                            Some(response) => response,
-                            None => return Ok(cancelled_outcome(full_content, saw_thinking)),
-                        };
+                    response = match send_once(client, &url, &req.api_key, &retry_body, &req.cancel)
+                        .await?
+                    {
+                        Some(response) => response,
+                        None => return Ok(cancelled_outcome(full_content, saw_thinking)),
+                    };
                     continue;
+                }
+                if !retried_folded_tools && context_length_rejection(&body_text) {
+                    let folded = fold_old_tool_outputs(&extra, KEEP_RECENT_TOOL_RESULTS);
+                    let retry_window = window_messages(
+                        &req.messages,
+                        &extra,
+                        req.engine.max_context_tokens,
+                        history_cap,
+                    );
+                    let before = estimate_request_tokens(&retry_window, &turn_extra);
+                    let after = estimate_request_tokens(&retry_window, &folded);
+                    if after < before {
+                        retried_folded_tools = true;
+                        turn_extra = folded;
+                        let retry_body = build_body(
+                            &req,
+                            &retry_window,
+                            effort_active,
+                            tools_active,
+                            &turn_extra,
+                        );
+                        has_image_url = body_has_image_url(&retry_body);
+                        response =
+                            match send_once(client, &url, &req.api_key, &retry_body, &req.cancel)
+                                .await?
+                            {
+                                Some(response) => response,
+                                None => return Ok(cancelled_outcome(full_content, saw_thinking)),
+                            };
+                        continue;
+                    }
                 }
                 if !retried_without_effort && effort_active.is_some() {
                     retried_without_effort = true;
                     effort_active = None;
-                    let retry_body = build_body(&req, &windowed, None, tools_active, &extra);
-                    response =
-                        match send_once(&client, &url, &req.api_key, &retry_body, &req.cancel)
-                            .await?
-                        {
-                            Some(response) => response,
-                            None => return Ok(cancelled_outcome(full_content, saw_thinking)),
-                        };
+                    let retry_body = build_body(&req, &windowed, None, tools_active, &turn_extra);
+                    response = match send_once(client, &url, &req.api_key, &retry_body, &req.cancel)
+                        .await?
+                    {
+                        Some(response) => response,
+                        None => return Ok(cancelled_outcome(full_content, saw_thinking)),
+                    };
                     continue;
                 }
                 if has_image_url && retried_without_effort {
@@ -773,15 +826,48 @@ where
         }
         steps += 1;
 
-        for call in &calls {
+        let mut cursor = 0usize;
+        while cursor < calls.len() {
             if breaker.tripped() {
+                let call = &calls[cursor];
                 extra.push(json!({
                     "role": "tool",
                     "tool_call_id": call.id,
                     "content": "熔断已触发，该调用未执行。"
                 }));
+                cursor += 1;
                 continue;
             }
+            if bridge.0.is_parallel_safe(&calls[cursor].name) && !req.cancel.is_cancelled() {
+                // 连续只读安全调用组成一个波次，并发上限 4；写/删/命令/需审批工具作为屏障串行。
+                let mut end = cursor;
+                while end < calls.len()
+                    && end - cursor < MAX_PARALLEL_READ_WAVE
+                    && bridge.0.is_parallel_safe(&calls[end].name)
+                {
+                    end += 1;
+                }
+                let wave = &calls[cursor..end];
+                let futures = wave.iter().map(|call| bridge.0.execute(call.clone()));
+                let results = tokio::select! {
+                    _ = req.cancel.cancelled() => {
+                        return Ok(cancelled_outcome(full_content, saw_thinking));
+                    }
+                    results = futures_util::future::join_all(futures) => results,
+                };
+                // 确定性保底：无论波次内谁先完成，写回与熔断记账都按原始 calls 顺序。
+                for (call, result) in wave.iter().zip(results.into_iter()) {
+                    extra.push(json!({
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "content": truncate_tool_content(&result.content)
+                    }));
+                    breaker.record_step(&call.name, &call.arguments, &result);
+                }
+                cursor = end;
+                continue;
+            }
+            let call = &calls[cursor];
             let future = bridge.0.execute(call.clone());
             let result = tokio::select! {
                 _ = req.cancel.cancelled() => {
@@ -795,6 +881,7 @@ where
                 "content": truncate_tool_content(&result.content)
             }));
             breaker.record_step(&call.name, &call.arguments, &result);
+            cursor += 1;
         }
         if breaker.tripped() {
             extra.push(json!({"role": "user", "content": WRAP_UP_PROMPT}));
@@ -1357,6 +1444,98 @@ mod tests {
         }
     }
 
+    fn multi_tool_call_sse(calls: &[(&str, &str)]) -> Vec<u8> {
+        let mut chunks: Vec<String> = Vec::new();
+        for (idx, (call_id, name)) in calls.iter().enumerate() {
+            chunks.push(format!(
+                "data: {}\n\n",
+                json!({"choices":[{"delta":{"tool_calls":[{"index": idx, "id": call_id, "type": "function", "function": {"name": name, "arguments": "{}"}}]}}]})
+            ));
+        }
+        chunks.push(format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{}, "finish_reason":"tool_calls"}]})
+        ));
+        chunks.push("data: [DONE]\n\n".to_string());
+        let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+        sse_ok(&refs)
+    }
+
+    struct WaveExecutor {
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ToolExecutor for WaveExecutor {
+        fn is_parallel_safe(&self, name: &str) -> bool {
+            name == "read_file"
+        }
+
+        fn execute<'a>(
+            &'a self,
+            call: ToolCallRequest,
+        ) -> Pin<Box<dyn Future<Output = ToolExecutionResult> + Send + 'a>> {
+            let active = self.active.clone();
+            let max_active = self.max_active.clone();
+            let calls = self.calls.clone();
+            Box::pin(async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(now, Ordering::SeqCst);
+                // 让排队在后的调用先完成，验证结果写回仍按原始 calls 顺序。
+                let delay = if call.id.ends_with('0') { 60 } else { 10 };
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                calls.lock().unwrap().push(call.id.clone());
+                ToolExecutionResult {
+                    tool_name: call.name.clone(),
+                    target_path: "D:\\workspace\\notes.md".to_string(),
+                    status: "ok".to_string(),
+                    summary: format!("已执行 {}", call.name),
+                    detail_text: None,
+                    content: format!("结果-{}", call.id),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_wave_runs_concurrently_and_keeps_original_call_order() {
+        let (url, seen) = spawn_mock(|idx, _body| {
+            if idx == 0 {
+                multi_tool_call_sse(&[
+                    ("call_0", "read_file"),
+                    ("call_1", "read_file"),
+                    ("call_2", "read_file"),
+                ])
+            } else {
+                sse_ok(&[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"都读完了\"}}]}\n\n",
+                    "data: [DONE]\n\n",
+                ])
+            }
+        })
+        .await;
+        let executor = Arc::new(WaveExecutor {
+            active: Arc::new(AtomicUsize::new(0)),
+            max_active: Arc::new(AtomicUsize::new(0)),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut req = request(&url, ReasoningEffort::None);
+        req.tools = Some(ToolBridge(executor.clone()));
+        let outcome = stream_chat(req, &mut |_| {}).await.unwrap();
+        assert_eq!(outcome.content, "都读完了");
+        let peak = executor.max_active.load(Ordering::SeqCst);
+        assert!(peak >= 2, "expected concurrent execution, peak={peak}");
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        let body = &bodies[1];
+        let first = body.find("结果-call_0").unwrap();
+        let second = body.find("结果-call_1").unwrap();
+        let third = body.find("结果-call_2").unwrap();
+        assert!(first < second && second < third);
+    }
+
     #[test]
     fn estimates_tokens_by_script_and_builds_attachment_cost() {
         assert_eq!(crate::budget::estimate_text_tokens("abcd"), 1);
@@ -1461,6 +1640,49 @@ mod tests {
         assert!(bodies[1].contains("HIST-6"));
         assert!(bodies[1].contains("LATEST"));
         assert!(bodies[1].contains("SYS-PROMPT"));
+    }
+
+    #[tokio::test]
+    async fn folds_old_tool_outputs_on_400_context_length_with_empty_history() {
+        let (url, seen) = spawn_mock(|idx, body| {
+            if idx < 7 {
+                tool_call_sse(
+                    &format!("call_{idx}"),
+                    "read_file",
+                    &[&format!("{{\"path\":\"f{idx}.md\"}}")],
+                )
+            } else if !body.contains("旧工具输出已折叠") {
+                plain(
+                    400,
+                    "{\"error\":{\"message\":\"This model's maximum context length is 4096 tokens\"}}",
+                )
+            } else {
+                sse_ok(&[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"折叠成功\"}}]}\n\n",
+                    "data: [DONE]\n\n",
+                ])
+            }
+        })
+        .await;
+        let big = format!("{}{}", "甲".repeat(1900), "尾部");
+        let (executor, calls) = ScriptExecutor::new(move |call| {
+            let mut result = tool_exec(&call.name, "D:\\notes\\big.txt", "ok");
+            result.content = big.clone();
+            result
+        });
+        let mut req = request(&url, ReasoningEffort::None);
+        req.tools = Some(ToolBridge(executor));
+        req.engine.max_tool_steps = 20;
+        let outcome = stream_chat(req, &mut |_| {}).await.unwrap();
+        assert_eq!(outcome.content, "折叠成功");
+        assert_eq!(calls.lock().unwrap().len(), 7);
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 9);
+        assert!(!bodies[7].contains("旧工具输出已折叠"));
+        assert!(bodies[8].contains("旧工具输出已折叠，原长 "));
+        assert!(bodies[8].contains("call_0"));
+        assert!(bodies[8].contains("尾部"));
+        assert!(bodies[8].len() < bodies[7].len());
     }
 
     #[tokio::test]

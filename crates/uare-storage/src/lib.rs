@@ -11,6 +11,7 @@ pub mod soul_templates;
 pub mod vault;
 pub mod workspace;
 
+use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
@@ -20,9 +21,9 @@ use serde::Deserialize;
 pub use agents::AgentMeta;
 pub use bootstrap::{bootstrap, BootstrapReport};
 pub use config::{
-    load_config, save_config, update_auto_remember, update_last_upload_dir, update_preferences,
-    ActiveConfig, Config, EngineConfig, MemoryConfig, NotificationsConfig, ProviderConfig,
-    ReasoningEffort, UiConfig,
+    load_config, save_config, update_auto_remember, update_config, update_last_upload_dir,
+    update_preferences, ActiveConfig, Config, EngineConfig, MemoryConfig, NotificationsConfig,
+    ProviderConfig, ReasoningEffort, UiConfig,
 };
 pub use paths::AppPaths;
 
@@ -106,6 +107,28 @@ pub fn chat_completions_url(base_url: &str) -> String {
     format!("{}/chat/completions", normalize_base_url(base_url))
 }
 
+/// 原子落盘：同目录写 UUID 临时文件 → rename 覆盖；rename 失败（Windows 上目标被占用等）
+/// 时删掉临时文件再直写目标，避免留下半截内容或残留 .tmp。
+pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<(), StorageError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{name}-{}.tmp", uuid::Uuid::new_v4().simple()));
+    if let Err(err) = fs::write(&tmp, content.as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        fs::write(path, content.as_bytes())?;
+    }
+    Ok(())
+}
+
 pub async fn probe_provider(
     base_url: &str,
     model: &str,
@@ -172,14 +195,14 @@ pub async fn test_and_save_provider(
 
     vault::save_api_key(&api_key)?;
 
-    let mut cfg = load_config(data_dir)?;
-    cfg.provider = ProviderConfig {
-        preset: input.preset.trim().to_string(),
-        base_url,
-        model,
-        reasoning_effort: input.reasoning_effort,
-    };
-    save_config(data_dir, &cfg)?;
+    let cfg = update_config(data_dir, |cfg| {
+        cfg.provider = ProviderConfig {
+            preset: input.preset.trim().to_string(),
+            base_url,
+            model,
+            reasoning_effort: input.reasoning_effort,
+        };
+    })?;
     Ok(cfg.provider)
 }
 

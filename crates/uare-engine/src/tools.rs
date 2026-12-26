@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -286,6 +286,33 @@ impl Failure {
     }
 }
 
+fn finish(name: &str, outcome: Result<Success, Failure>) -> ToolExecution {
+    match outcome {
+        Ok(success) => ToolExecution {
+            tool_name: name.to_string(),
+            target_path: success.target_path,
+            status: "ok".to_string(),
+            summary: success.summary,
+            detail_text: success.detail,
+            content: success.content,
+            audit: success.audit,
+        },
+        Err(failure) => ToolExecution {
+            tool_name: name.to_string(),
+            target_path: String::new(),
+            status: if failure.denied {
+                "denied".to_string()
+            } else {
+                "failed".to_string()
+            },
+            summary: failure.summary.unwrap_or_else(|| failure.message.clone()),
+            detail_text: None,
+            content: failure.message,
+            audit: None,
+        },
+    }
+}
+
 fn cap_chars(text: &str, max: usize) -> (String, bool) {
     if text.chars().count() <= max {
         return (text.to_string(), false);
@@ -397,11 +424,12 @@ fn build_diff(old: Option<&str>, new: &str) -> DiffOut {
     }
 }
 
+#[derive(Clone)]
 pub struct ToolSession {
     data_dir: PathBuf,
     agent_id: String,
-    policy: AgentPolicy,
-    hashes: HashMap<String, String>,
+    policy: Arc<RwLock<AgentPolicy>>,
+    hashes: Arc<Mutex<HashMap<String, String>>>,
     locks: Arc<PathLocks>,
     trasher: Arc<dyn FileTrasher>,
     cancel: Option<CancellationToken>,
@@ -417,12 +445,37 @@ impl ToolSession {
         Self {
             data_dir,
             agent_id: agent_id.to_string(),
-            policy,
-            hashes: HashMap::new(),
+            policy: Arc::new(RwLock::new(policy)),
+            hashes: Arc::new(Mutex::new(HashMap::new())),
             locks,
             trasher: Arc::new(SystemTrasher),
             cancel: None,
         }
+    }
+
+    fn scope(&self) -> PermissionScope {
+        self.policy
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .scope
+    }
+
+    fn needs_approval(&self, name: &str) -> bool {
+        self.policy
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .needs_approval(name)
+    }
+
+    fn allows_skill(&self, name: &str) -> bool {
+        self.policy
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .allows_skill(name)
+    }
+
+    fn lock_hashes(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.hashes.lock().unwrap_or_else(|err| err.into_inner())
     }
 
     pub fn with_trasher(mut self, trasher: Arc<dyn FileTrasher>) -> Self {
@@ -435,14 +488,18 @@ impl ToolSession {
         self
     }
 
-    pub fn allow_always(&mut self, tool: &str) -> bool {
-        self.policy.global_policy.set_always(tool)
+    pub fn allow_always(&self, tool: &str) -> bool {
+        self.policy
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .global_policy
+            .set_always(tool)
     }
 
     fn resolve_cwd(&self, args: &Value) -> Result<PathBuf, String> {
         ensure_workspace(&self.data_dir, &self.agent_id).map_err(|err| err.to_string())?;
         let raw = non_empty_arg(args, "cwd").unwrap_or_else(|| ".".to_string());
-        let path = resolve_tool_path(&self.data_dir, &self.agent_id, self.policy.scope, &raw)
+        let path = resolve_tool_path(&self.data_dir, &self.agent_id, self.scope(), &raw)
             .map_err(|err| err.to_string())?;
         if !path.is_dir() {
             return Err("执行目录不存在，请检查后再试。".to_string());
@@ -450,18 +507,21 @@ impl ToolSession {
         Ok(path)
     }
 
-    pub fn policy(&self) -> &AgentPolicy {
-        &self.policy
+    pub fn policy(&self) -> AgentPolicy {
+        self.policy
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
     }
 
     pub fn recorded_hash(&self, path: &Path) -> Option<String> {
-        self.hashes.get(&compare_key(path)).cloned()
+        self.lock_hashes().get(&compare_key(path)).cloned()
     }
 
     fn resolve(&self, args: &Value) -> Result<PathBuf, String> {
         ensure_workspace(&self.data_dir, &self.agent_id).map_err(|err| err.to_string())?;
         let raw = non_empty_arg(args, "path").unwrap_or_else(|| ".".to_string());
-        resolve_tool_path(&self.data_dir, &self.agent_id, self.policy.scope, &raw)
+        resolve_tool_path(&self.data_dir, &self.agent_id, self.scope(), &raw)
             .map_err(|err| err.to_string())
     }
 
@@ -510,9 +570,9 @@ impl ToolSession {
 
     fn stale_hash(&self, canonical: &Path) -> Option<String> {
         let key = compare_key(canonical);
-        let recorded = self.hashes.get(&key)?;
+        let recorded = self.lock_hashes().get(&key).cloned()?;
         let bytes = fs::read(canonical).ok()?;
-        if sha256_hex(&bytes) != *recorded {
+        if sha256_hex(&bytes) != recorded {
             return Some(
                 "这个文件在你上次读取之后已经被改动过，请重新读取确认后再修改。".to_string(),
             );
@@ -534,7 +594,7 @@ impl ToolSession {
                 Ok(path) => {
                     planned.target_path = display_path(&path);
                     planned.canonical_key = Some(compare_key(&path));
-                    planned.needs_approval = self.policy.needs_approval(name);
+                    planned.needs_approval = self.needs_approval(name);
                 }
                 Err(err) => planned.blocked = Some(err),
             },
@@ -572,10 +632,10 @@ impl ToolSession {
                         }
                     }
                 }
-                planned.needs_approval = self.policy.needs_approval(name);
+                planned.needs_approval = self.needs_approval(name);
             }
             "run_shell" => {
-                if self.policy.scope != PermissionScope::Global {
+                if self.scope() != PermissionScope::Global {
                     planned.blocked = Some(SHELL_WORKSPACE_DENIED.to_string());
                     return planned;
                 }
@@ -586,7 +646,7 @@ impl ToolSession {
                 match self.resolve_cwd(args) {
                     Ok(cwd) => {
                         planned.target_path = display_path(&cwd);
-                        planned.needs_approval = self.policy.needs_approval("run_shell");
+                        planned.needs_approval = self.needs_approval("run_shell");
                         planned.diff_preview = Some(command);
                     }
                     Err(err) => planned.blocked = Some(err),
@@ -600,7 +660,7 @@ impl ToolSession {
                 match web::validate_url(&raw) {
                     Ok(url) => {
                         planned.target_path = url.to_string();
-                        planned.needs_approval = self.policy.needs_approval("fetch_url");
+                        planned.needs_approval = self.needs_approval("fetch_url");
                     }
                     Err(err) => planned.blocked = Some(err),
                 }
@@ -617,42 +677,43 @@ impl ToolSession {
         planned
     }
 
-    pub fn execute(&mut self, name: &str, args: &Value) -> ToolExecution {
+    /// 异步执行：异步 I/O 工具（run_shell / fetch_url）直接 await，仅本地磁盘工具移入阻塞线程池。
+    pub async fn execute(&self, name: &str, args: Value) -> ToolExecution {
+        match name {
+            "run_shell" => finish(name, self.exec_run_shell(&args).await),
+            "fetch_url" => finish(name, self.exec_fetch_url(&args).await),
+            _ => {
+                let session = self.clone();
+                let tool_name = name.to_string();
+                match tokio::task::spawn_blocking(move || session.execute_sync(&tool_name, &args))
+                    .await
+                {
+                    Ok(execution) => execution,
+                    Err(_) => ToolExecution {
+                        tool_name: name.to_string(),
+                        target_path: String::new(),
+                        status: "failed".to_string(),
+                        summary: "工具执行被中断了。".to_string(),
+                        detail_text: None,
+                        content: "工具执行被中断了，请稍后再试。".to_string(),
+                        audit: None,
+                    },
+                }
+            }
+        }
+    }
+
+    fn execute_sync(&self, name: &str, args: &Value) -> ToolExecution {
         let outcome: Result<Success, Failure> = match name {
             "list_dir" => self.exec_list_dir(args),
             "read_file" => self.exec_read_file(args),
             "search_text" => self.exec_search_text(args),
             "write_file" => self.exec_write_file(args),
             "delete_file" => self.exec_delete_file(args),
-            "run_shell" => self.exec_run_shell(args),
-            "fetch_url" => self.exec_fetch_url(args),
             "read_skill" => self.exec_read_skill(args),
             _ => Err(Failure::failed(format!("没有这个工具：{name}"))),
         };
-        match outcome {
-            Ok(success) => ToolExecution {
-                tool_name: name.to_string(),
-                target_path: success.target_path,
-                status: "ok".to_string(),
-                summary: success.summary,
-                detail_text: success.detail,
-                content: success.content,
-                audit: success.audit,
-            },
-            Err(failure) => ToolExecution {
-                tool_name: name.to_string(),
-                target_path: String::new(),
-                status: if failure.denied {
-                    "denied".to_string()
-                } else {
-                    "failed".to_string()
-                },
-                summary: failure.summary.unwrap_or_else(|| failure.message.clone()),
-                detail_text: None,
-                content: failure.message,
-                audit: None,
-            },
-        }
+        finish(name, outcome)
     }
 
     pub fn execution_result(&self, execution: ToolExecution) -> ToolExecutionResult {
@@ -698,7 +759,7 @@ impl ToolSession {
         })
     }
 
-    fn exec_read_file(&mut self, args: &Value) -> Result<Success, Failure> {
+    fn exec_read_file(&self, args: &Value) -> Result<Success, Failure> {
         let path = self.resolve(args).map_err(Failure::failed)?;
         if !path.is_file() {
             return Err(Failure::failed(
@@ -713,7 +774,7 @@ impl ToolSession {
         let lines: Vec<&str> = text.lines().collect();
         let total_lines = lines.len();
         let key = compare_key(&path);
-        self.hashes.insert(key, sha256_hex(&bytes));
+        self.lock_hashes().insert(key, sha256_hex(&bytes));
         if total_lines == 0 {
             return Ok(Success {
                 target_path: display.clone(),
@@ -810,7 +871,7 @@ impl ToolSession {
         })
     }
 
-    fn exec_write_file(&mut self, args: &Value) -> Result<Success, Failure> {
+    fn exec_write_file(&self, args: &Value) -> Result<Success, Failure> {
         let path = self.resolve(args).map_err(Failure::failed)?;
         if is_protected_data_path(&self.data_dir, &path) {
             return Err(Failure::denied(
@@ -842,7 +903,7 @@ impl ToolSession {
         }
         fs::write(&path, new_text.as_bytes())
             .map_err(|err| Failure::failed(format!("写入文件失败：{err}")))?;
-        self.hashes
+        self.lock_hashes()
             .insert(key.clone(), sha256_hex(new_text.as_bytes()));
         let diff = build_diff(old.as_deref(), &new_text);
         let summary = match old {
@@ -874,14 +935,14 @@ impl ToolSession {
         })
     }
 
-    fn trash_file(&mut self, path: &Path) -> Result<(), String> {
+    fn trash_file(&self, path: &Path) -> Result<(), String> {
         let target = strip_verbatim(path);
         self.trasher
             .trash(&target)
             .map_err(|_| TRASH_ERROR_TEXT.to_string())
     }
 
-    fn exec_delete_file(&mut self, args: &Value) -> Result<Success, Failure> {
+    fn exec_delete_file(&self, args: &Value) -> Result<Success, Failure> {
         let path = self.resolve(args).map_err(Failure::failed)?;
         if is_protected_data_path(&self.data_dir, &path) {
             return Err(Failure::denied(
@@ -908,7 +969,7 @@ impl ToolSession {
         }
         let display = display_path(&path);
         self.trash_file(&path).map_err(Failure::failed)?;
-        self.hashes.remove(&key);
+        self.lock_hashes().remove(&key);
         Ok(Success {
             target_path: display.clone(),
             summary: format!("已移入回收站：{display}"),
@@ -922,8 +983,8 @@ impl ToolSession {
         })
     }
 
-    fn exec_run_shell(&self, args: &Value) -> Result<Success, Failure> {
-        if self.policy.scope != PermissionScope::Global {
+    async fn exec_run_shell(&self, args: &Value) -> Result<Success, Failure> {
+        if self.scope() != PermissionScope::Global {
             return Err(Failure::denied(SHELL_WORKSPACE_DENIED));
         }
         let command = non_empty_arg(args, "command")
@@ -935,6 +996,7 @@ impl ToolSession {
         let cancel = self.cancel.clone().unwrap_or_default();
         let outcome =
             shell::run_shell_command(&command, &cwd, Duration::from_secs(timeout_secs), &cancel)
+                .await
                 .map_err(Failure::failed)?;
         let cwd_text = display_path(&cwd);
         let (body, chopped) = cap_chars(&outcome.output, shell::MAX_OUTPUT_CHARS);
@@ -978,10 +1040,12 @@ impl ToolSession {
         })
     }
 
-    fn exec_fetch_url(&self, args: &Value) -> Result<Success, Failure> {
+    async fn exec_fetch_url(&self, args: &Value) -> Result<Success, Failure> {
         let raw = non_empty_arg(args, "url")
             .ok_or_else(|| Failure::failed("请提供要查看的网页地址。".to_string()))?;
-        let page = web::fetch_url(&raw, self.cancel.as_ref()).map_err(Failure::failed)?;
+        let page = web::fetch_url(&raw, self.cancel.as_ref())
+            .await
+            .map_err(Failure::failed)?;
         let summary = format!("已查看网页 {}", page.host);
         let content = format!("网页：{}\n\n{}", page.url, page.text);
         Ok(Success {
@@ -996,7 +1060,7 @@ impl ToolSession {
     fn exec_read_skill(&self, args: &Value) -> Result<Success, Failure> {
         let name = non_empty_arg(args, "name")
             .ok_or_else(|| Failure::failed("请提供要查阅的技能名字。".to_string()))?;
-        if !self.policy.allows_skill(&name) {
+        if !self.allows_skill(&name) {
             return Err(Failure::denied(
                 "这个技能还没有启用，不能在当前对话里查阅。",
             ));
@@ -1140,6 +1204,14 @@ mod tests {
         dir
     }
 
+    fn run_tool(session: &ToolSession, name: &str, args: &Value) -> ToolExecution {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(session.execute(name, args.clone()))
+    }
+
     fn session(data_dir: &Path, policy: AgentPolicy) -> ToolSession {
         ensure_workspace(data_dir, "xiaoman").unwrap();
         ToolSession::new(
@@ -1169,9 +1241,9 @@ mod tests {
         write(&root, ".git/config", "git");
         write(&root, "node_modules/pkg/index.js", "js");
         write(&root, "target/debug/x", "bin");
-        let mut tool = session(&data, AgentPolicy::default());
+        let tool = session(&data, AgentPolicy::default());
 
-        let shallow = tool.execute("list_dir", &json!({}));
+        let shallow = run_tool(&tool, "list_dir", &json!({}));
         assert_eq!(shallow.status, "ok");
         assert!(shallow.content.contains("top.txt"));
         assert!(shallow.content.contains("a/"));
@@ -1181,7 +1253,7 @@ mod tests {
         assert!(!shallow.content.contains("target/"));
         assert!(shallow.summary.contains("已查看"));
 
-        let deeper = tool.execute("list_dir", &json!({"max_depth": 9}));
+        let deeper = run_tool(&tool, "list_dir", &json!({"max_depth": 9}));
         assert!(deeper.content.contains("a/one.txt"));
         assert!(deeper.content.contains("a/b/"));
         assert!(!deeper.content.contains("deep.txt"));
@@ -1193,8 +1265,9 @@ mod tests {
         let data = temp_data_dir("read");
         let root = workspace_dir(&data, "xiaoman");
         write(&root, "notes.md", "line1\nline2\nline3\nline4\nline5\n");
-        let mut tool = session(&data, AgentPolicy::default());
-        let page = tool.execute(
+        let tool = session(&data, AgentPolicy::default());
+        let page = run_tool(
+            &tool,
             "read_file",
             &json!({"path": "notes.md", "start_line": 2, "end_line": 3}),
         );
@@ -1213,7 +1286,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         write(&root, "big.txt", &big);
-        let capped = tool.execute("read_file", &json!({"path": "big.txt"}));
+        let capped = run_tool(&tool, "read_file", &json!({"path": "big.txt"}));
         assert_eq!(capped.status, "ok");
         assert!(capped.content.contains("内容过长"));
         assert!(capped.content.contains("总行数：300"));
@@ -1232,8 +1305,8 @@ mod tests {
         let mut binary = vec![0u8, 1, 2];
         binary.extend_from_slice(b"needle in binary");
         fs::write(root.join("sub/data.bin"), binary).unwrap();
-        let mut tool = session(&data, AgentPolicy::default());
-        let found = tool.execute("search_text", &json!({"query": "needle"}));
+        let tool = session(&data, AgentPolicy::default());
+        let found = run_tool(&tool, "search_text", &json!({"query": "needle"}));
         assert_eq!(found.status, "ok");
         assert!(found.content.contains("docs/guide.md:2: needle here"));
         assert!(!found.content.contains(".git"));
@@ -1247,13 +1320,13 @@ mod tests {
         let data = temp_data_dir("write");
         let root = workspace_dir(&data, "xiaoman");
         write(&root, "todo.md", "first line\nsecond line\nthird line\n");
-        let mut tool = session(&data, AgentPolicy::default());
+        let tool = session(&data, AgentPolicy::default());
         assert_eq!(
-            tool.execute("read_file", &json!({"path": "todo.md"}))
-                .status,
+            run_tool(&tool, "read_file", &json!({"path": "todo.md"})).status,
             "ok"
         );
-        let replaced = tool.execute(
+        let replaced = run_tool(
+            &tool,
             "write_file",
             &json!({"path": "todo.md", "old_text": "second line", "new_text": "changed line"}),
         );
@@ -1275,7 +1348,8 @@ mod tests {
             .contains("+changed line"));
 
         fs::write(root.join("todo.md"), "changed by someone else\n").unwrap();
-        let conflict = tool.execute(
+        let conflict = run_tool(
+            &tool,
             "write_file",
             &json!({"path": "todo.md", "content": "overwrite"}),
         );
@@ -1287,11 +1361,11 @@ mod tests {
         );
 
         assert_eq!(
-            tool.execute("read_file", &json!({"path": "todo.md"}))
-                .status,
+            run_tool(&tool, "read_file", &json!({"path": "todo.md"})).status,
             "ok"
         );
-        let ok = tool.execute(
+        let ok = run_tool(
+            &tool,
             "write_file",
             &json!({"path": "todo.md", "content": "fresh\n"}),
         );
@@ -1299,7 +1373,8 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("todo.md")).unwrap(), "fresh\n");
 
         write(&root, "amb.md", "aa\naa\n");
-        let ambiguous = tool.execute(
+        let ambiguous = run_tool(
+            &tool,
             "write_file",
             &json!({"path": "amb.md", "old_text": "aa", "new_text": "bb"}),
         );
@@ -1368,15 +1443,14 @@ mod tests {
         let trasher = Arc::new(SilentTrasher {
             last: Mutex::new(None),
         });
-        let mut tool = session(&data, AgentPolicy::default()).with_trasher(trasher.clone());
+        let tool = session(&data, AgentPolicy::default()).with_trasher(trasher.clone());
         let verbatim = PathBuf::from(format!(r"\\?\{}", root.join("verbatim.txt").display()));
         tool.trash_file(&verbatim).unwrap();
         let recorded = trasher.last.lock().unwrap().clone().unwrap();
         assert!(!recorded.to_string_lossy().starts_with(r"\\?\"));
 
-        let mut failing =
-            session(&data, AgentPolicy::default()).with_trasher(Arc::new(FailingTrasher));
-        let result = failing.execute("delete_file", &json!({"path": "locked.txt"}));
+        let failing = session(&data, AgentPolicy::default()).with_trasher(Arc::new(FailingTrasher));
+        let result = run_tool(&failing, "delete_file", &json!({"path": "locked.txt"}));
         assert_eq!(result.status, "failed");
         assert!(!result.content.contains("Os {"));
         assert!(result.content.contains("回收站"));
@@ -1392,20 +1466,20 @@ mod tests {
         write(&root, "nonempty/keep.txt", "keep");
         fs::create_dir_all(root.join("empty")).unwrap();
         let trasher = RecordingTrasher::new();
-        let mut tool = session(&data, AgentPolicy::default()).with_trasher(trasher.clone());
+        let tool = session(&data, AgentPolicy::default()).with_trasher(trasher.clone());
 
-        let refused = tool.execute("delete_file", &json!({"path": "nonempty"}));
+        let refused = run_tool(&tool, "delete_file", &json!({"path": "nonempty"}));
         assert_eq!(refused.status, "failed");
         assert!(refused.content.contains("空文件夹"));
         assert!(root.join("nonempty/keep.txt").is_file());
         assert_eq!(trasher.count(), 0);
 
-        let removed_file = tool.execute("delete_file", &json!({"path": "file.txt"}));
+        let removed_file = run_tool(&tool, "delete_file", &json!({"path": "file.txt"}));
         assert_eq!(removed_file.status, "ok");
         assert!(!root.join("file.txt").exists());
         assert!(removed_file.summary.contains("已移入回收站"));
 
-        let removed_dir = tool.execute("delete_file", &json!({"path": "empty"}));
+        let removed_dir = run_tool(&tool, "delete_file", &json!({"path": "empty"}));
         assert_eq!(removed_dir.status, "ok");
         assert!(!root.join("empty").exists());
         assert_eq!(trasher.count(), 2);
@@ -1436,9 +1510,8 @@ mod tests {
         policy.global_policy.write_file = ToolPolicyAction::Auto;
         policy.global_policy.delete_file = ToolPolicyAction::Auto;
         let trasher = RecordingTrasher::new();
-        let mut tool =
-            ToolSession::new(data.clone(), "xiaoman", policy, Arc::new(PathLocks::new()))
-                .with_trasher(trasher.clone());
+        let tool = ToolSession::new(data.clone(), "xiaoman", policy, Arc::new(PathLocks::new()))
+            .with_trasher(trasher.clone());
         for rel in ["config.toml", "data/chat.db", "agents/xiaoman/policy.toml"] {
             let full = data.join(rel);
             let plan = tool.plan(
@@ -1449,12 +1522,17 @@ mod tests {
                 plan.blocked.is_some(),
                 "write plan should be blocked for {rel}"
             );
-            let write = tool.execute(
+            let write = run_tool(
+                &tool,
                 "write_file",
                 &json!({"path": full.to_string_lossy(), "content": "hack"}),
             );
             assert_eq!(write.status, "denied");
-            let delete = tool.execute("delete_file", &json!({"path": full.to_string_lossy()}));
+            let delete = run_tool(
+                &tool,
+                "delete_file",
+                &json!({"path": full.to_string_lossy()}),
+            );
             assert_eq!(delete.status, "denied");
             assert!(full.is_file());
         }
@@ -1479,19 +1557,19 @@ mod tests {
         .unwrap();
         let mut policy = AgentPolicy::default();
         policy.enabled_skills = vec!["writer".to_string()];
-        let mut tool = session(&data, policy);
+        let tool = session(&data, policy);
 
-        let ok = tool.execute("read_skill", &json!({"name": "writer"}));
+        let ok = run_tool(&tool, "read_skill", &json!({"name": "writer"}));
         assert_eq!(ok.status, "ok");
         assert!(ok.content.contains("正文内容"));
         assert_eq!(ok.summary, "已查阅技能 writer");
 
-        let disabled = tool.execute("read_skill", &json!({"name": "other"}));
+        let disabled = run_tool(&tool, "read_skill", &json!({"name": "other"}));
         assert_eq!(disabled.status, "denied");
         assert!(disabled.content.contains("没有启用"));
-        let escape = tool.execute("read_skill", &json!({"name": "../writer"}));
+        let escape = run_tool(&tool, "read_skill", &json!({"name": "../writer"}));
         assert_eq!(escape.status, "denied");
-        let missing = tool.execute("read_skill", &json!({}));
+        let missing = run_tool(&tool, "read_skill", &json!({}));
         assert_eq!(missing.status, "failed");
         let _ = fs::remove_dir_all(&data);
     }
@@ -1499,11 +1577,11 @@ mod tests {
     #[test]
     fn workspace_scope_hard_rejects_run_shell_before_approval() {
         let data = temp_data_dir("shellws");
-        let mut tool = session(&data, AgentPolicy::default());
+        let tool = session(&data, AgentPolicy::default());
         let plan = tool.plan("run_shell", &json!({"command": "Write-Output hi"}));
         assert!(plan.blocked.as_deref().unwrap_or("").contains("全局可见"));
         assert!(!plan.needs_approval);
-        let result = tool.execute("run_shell", &json!({"command": "Write-Output hi"}));
+        let result = run_tool(&tool, "run_shell", &json!({"command": "Write-Output hi"}));
         assert_eq!(result.status, "denied");
         assert!(result.content.contains("当前处于专属空间模式"));
         let _ = fs::remove_dir_all(&data);
@@ -1514,7 +1592,7 @@ mod tests {
         let data = temp_data_dir("shellglobal");
         let mut policy = AgentPolicy::default();
         policy.scope = PermissionScope::Global;
-        let mut tool = session(&data, policy);
+        let tool = session(&data, policy);
         let plan = tool.plan("run_shell", &json!({"command": "Write-Output hi"}));
         assert!(plan.blocked.is_none());
         assert!(plan.needs_approval);

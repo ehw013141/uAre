@@ -2,7 +2,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use uare_storage::chat_completions_url;
-use uare_storage::memory::{MemoryOp, COMPACT_TARGET, COMPACT_TRIGGER, MEMORY_SOFT_LIMIT};
+use uare_storage::memory::{
+    MemoryDoc, MemoryOp, COMPACT_TARGET, COMPACT_TRIGGER, MEMORY_SOFT_LIMIT,
+};
 
 pub const CLUE_WORDS: [&str; 9] = [
     "记住",
@@ -44,18 +46,19 @@ pub fn compaction_directive(used_chars: usize) -> Option<String> {
 const BASE_SYSTEM: &str = "你负责整理长期记忆。只输出 JSON，格式为 {\"ops\": [{\"op\": \"add\"|\"replace\"|\"remove\", \"category\"?: \"about\"|\"preference\"|\"recent\", \"target\"?: 编号, \"text\"?: \"内容\"}]}。只记录用户主动透露、以后用得上的稳定信息；不要记录一次性闲聊；不要记录密码、密钥、令牌、身份证号、银行卡号。单条不超过 120 字，最多 3 条 ops；没有值得记的就返回 {\"ops\": []}。";
 
 pub fn build_extractor_messages(memory_markdown: &str, dialogue: &str) -> (String, String) {
-    let trimmed = memory_markdown.trim();
-    let used = trimmed.chars().count();
+    let doc = MemoryDoc::from_markdown(memory_markdown);
+    let (numbered, used) = if doc.total_items() == 0 {
+        ("（当前记忆为空）".to_string(), 0)
+    } else {
+        // 展示带分区与 1-based 编号的条目，与 apply_single 的 target 对齐；
+        // 占用字数仍按真实 MEMORY.md 字符数计算，不被编号前缀撑大。
+        (doc.numbered(), doc.char_count())
+    };
     let mut system = String::from(BASE_SYSTEM);
     if let Some(directive) = compaction_directive(used) {
         system.push_str("\n\n");
         system.push_str(&directive);
     }
-    let numbered = if trimmed.is_empty() {
-        "（当前记忆为空）".to_string()
-    } else {
-        trimmed.to_string()
-    };
     let user = format!(
         "当前 MEMORY.md：\n{numbered}\n\n当前占用 {used} / {MEMORY_SOFT_LIMIT} 字符（{}%）\n\n最近对话：\n{dialogue}",
         used * 100 / MEMORY_SOFT_LIMIT
@@ -130,36 +133,42 @@ pub async fn extract_ops(
 ) -> Option<Vec<MemoryOp>> {
     let (system, user) = build_extractor_messages(memory_markdown, dialogue);
     let url = chat_completions_url(base_url);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .connect_timeout(Duration::from_secs(8))
-        .build()
-        .ok()?;
+    let client = crate::shared_llm_client();
 
-    let mut body = extraction_body(model, &system, &user, None);
-    let mut response = client
-        .post(&url)
-        .header(
-            reqwest::header::AUTHORIZATION,
-            format!("Bearer {}", api_key.trim()),
-        )
-        .json(&body)
-        .send()
-        .await
-        .ok()?;
-
-    if matches!(response.status().as_u16(), 400 | 422) {
-        body = extraction_body(model, &system, &user, Some("none"));
-        response = client
+    // 首包显式关闭思考，避免推理模型把 max_tokens: 400 耗在思考阶段把 JSON 截断；
+    // 仅当服务端不认这个字段（400/422）时，降级为省略 reasoning_effort 重试一次。
+    let mut body = extraction_body(model, &system, &user, Some("none"));
+    let mut response = tokio::time::timeout(
+        Duration::from_secs(20),
+        client
             .post(&url)
             .header(
                 reqwest::header::AUTHORIZATION,
                 format!("Bearer {}", api_key.trim()),
             )
             .json(&body)
-            .send()
-            .await
-            .ok()?;
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    if matches!(response.status().as_u16(), 400 | 422) {
+        body = extraction_body(model, &system, &user, None);
+        response = tokio::time::timeout(
+            Duration::from_secs(20),
+            client
+                .post(&url)
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    format!("Bearer {}", api_key.trim()),
+                )
+                .json(&body)
+                .send(),
+        )
+        .await
+        .ok()?
+        .ok()?;
     }
 
     if !response.status().is_success() {
@@ -227,5 +236,112 @@ mod tests {
         assert_eq!(body["max_tokens"], 400);
         assert!(body.get("temperature").is_none());
         assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn build_messages_numbers_items_and_reports_real_char_count() {
+        let memory = "## 关于你\n- 我叫阿泽\n\n## 偏好与习惯\n- 喜欢简洁的回答\n";
+        let (_, user) = build_extractor_messages(memory, "用户：你好");
+        assert!(user.contains("1. 我叫阿泽"), "{user}");
+        assert!(user.contains("(category: about)"), "{user}");
+        assert!(user.contains("(category: preference)"), "{user}");
+        assert!(user.contains("1. 喜欢简洁的回答"), "{user}");
+        let used = MemoryDoc::from_markdown(memory).char_count();
+        assert!(
+            user.contains(&format!("当前占用 {used} / {MEMORY_SOFT_LIMIT}")),
+            "{user}"
+        );
+
+        let (_, empty) = build_extractor_messages("## 关于你\n\n## 偏好与习惯\n", "用户：你好");
+        assert!(empty.contains("（当前记忆为空）"), "{empty}");
+        assert!(
+            empty.contains(&format!("当前占用 0 / {MEMORY_SOFT_LIMIT}")),
+            "{empty}"
+        );
+    }
+
+    fn read_http_body(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).unwrap();
+            assert!(n > 0, "connection closed before header end");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+        let content_length: usize = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8_lossy(&buf[header_end..header_end + content_length]).to_string()
+    }
+
+    #[tokio::test]
+    async fn extract_ops_sends_none_effort_then_drops_it_after_400() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel::<String>();
+        let server = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let body = read_http_body(&mut stream);
+                tx.send(body).unwrap();
+                if attempt == 0 {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                } else {
+                    let content =
+                        "{\"ops\":[{\"op\":\"add\",\"category\":\"about\",\"text\":\"我叫阿泽\"}]}";
+                    let payload = serde_json::json!({
+                        "choices": [{"message": {"content": content}}]
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let ops = extract_ops(
+            &format!("http://{addr}"),
+            "deepseek-flash",
+            "test-key",
+            "## 关于你\n- 我叫阿泽\n",
+            "用户：我叫阿泽",
+        )
+        .await
+        .unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].op, "add");
+        assert_eq!(ops[0].text.as_deref(), Some("我叫阿泽"));
+
+        let first = rx.recv().unwrap();
+        let second = rx.recv().unwrap();
+        server.join().unwrap();
+        assert!(first.contains("\"reasoning_effort\":\"none\""), "{first}");
+        assert!(!second.contains("reasoning_effort"), "{second}");
     }
 }

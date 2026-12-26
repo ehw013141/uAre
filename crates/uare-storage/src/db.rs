@@ -446,6 +446,16 @@ CREATE INDEX IF NOT EXISTS idx_file_audit_path ON file_audit_logs(file_path, cre
 
 const CONVERSATION_SELECT: &str = "SELECT c.id, c.agent_id, c.agent_name, c.title, c.last_message_preview, c.pinned, c.created_at, c.updated_at, c.unread_count, c.parent_conversation_id, c.forked_from_message_id, p.title FROM conversations c LEFT JOIN conversations p ON p.id = c.parent_conversation_id";
 
+const SEARCH_LONG_SQL: &str = "SELECT c.id FROM conversations c
+     WHERE c.title LIKE ?1 ESCAPE '\\'
+        OR c.agent_name LIKE ?1 ESCAPE '\\'
+        OR c.id IN (
+            SELECT m.conversation_id FROM messages_fts
+            JOIN messages m ON m.id = messages_fts.rowid
+            WHERE messages_fts MATCH ?2
+        )
+     ORDER BY c.pinned DESC, c.updated_at DESC, c.created_at DESC";
+
 pub const FORK_TITLE_SUFFIX: &str = " · 分支";
 
 fn migrate_conversation_fork(conn: &Connection) -> Result<(), StorageError> {
@@ -1180,21 +1190,7 @@ impl ChatDb {
         let mut out = Vec::new();
         if keyword.chars().count() >= 3 {
             let phrase = format!("\"{}\"", keyword.replace('"', "\"\""));
-            let mut stmt = conn.prepare(
-                "SELECT c.id FROM conversations c
-                 WHERE c.title LIKE ?1 ESCAPE '\\'
-                    OR c.agent_name LIKE ?1 ESCAPE '\\'
-                    OR c.id IN (
-                        SELECT m.conversation_id FROM messages_fts
-                        JOIN messages m ON m.id = messages_fts.rowid
-                        WHERE messages_fts MATCH ?2
-                    )
-                    OR c.id IN (
-                        SELECT DISTINCT conversation_id FROM messages
-                        WHERE content LIKE ?1 ESCAPE '\\'
-                    )
-                 ORDER BY c.pinned DESC, c.updated_at DESC, c.created_at DESC",
-            )?;
+            let mut stmt = conn.prepare(SEARCH_LONG_SQL)?;
             let rows = stmt.query_map(params![pattern, phrase], |row| row.get::<_, String>(0))?;
             for row in rows {
                 out.push(row?);
@@ -1515,6 +1511,41 @@ mod tests {
             db.search_conversations("去公园").unwrap(),
             vec![c.id.clone()]
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_keyword_search_plan_uses_fts_instead_of_messages_like_scan() {
+        let dir = temp_dir("fts-plan");
+        let db = ChatDb::open(&dir).unwrap();
+        let conv = db
+            .create_conversation("default", "小芽", "杭州周末")
+            .unwrap();
+        db.add_user_message(&conv.id, "周末想去杭州西湖边散步", "小芽")
+            .unwrap();
+
+        let keyword = "杭州西湖边";
+        let phrase = format!("\"{}\"", keyword.replace('"', "\"\""));
+        let conn = db.conn().unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {SEARCH_LONG_SQL}"))
+            .unwrap();
+        let details: Vec<String> = stmt
+            .query_map(params![format!("%{keyword}%"), phrase], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        let joined = details.join("\n").to_lowercase();
+        assert!(joined.contains("messages_fts"), "plan={joined}");
+        for line in &details {
+            let lower = line.to_lowercase();
+            let scans_messages_table =
+                lower.contains("scan messages") && !lower.contains("messages_fts");
+            assert!(!scans_messages_table, "plan still scans messages: {line}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

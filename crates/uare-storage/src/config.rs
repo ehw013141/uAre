@@ -2,10 +2,20 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
 use crate::StorageError;
+
+static CONFIG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn config_lock() -> MutexGuard<'static, ()> {
+    CONFIG_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 pub const DEFAULT_SCHEMA_VERSION: u32 = 1;
 
@@ -246,10 +256,15 @@ pub fn config_path(data_dir: &Path) -> PathBuf {
 }
 
 pub fn load_config(data_dir: &Path) -> Result<Config, StorageError> {
+    let _guard = config_lock();
+    load_config_unlocked(data_dir)
+}
+
+fn load_config_unlocked(data_dir: &Path) -> Result<Config, StorageError> {
     let path = config_path(data_dir);
     if !path.exists() {
         let cfg = Config::default();
-        save_config(data_dir, &cfg)?;
+        save_config_unlocked(data_dir, &cfg)?;
         return Ok(cfg);
     }
     let text = fs::read_to_string(&path)?;
@@ -259,15 +274,31 @@ pub fn load_config(data_dir: &Path) -> Result<Config, StorageError> {
 }
 
 pub fn save_config(data_dir: &Path, cfg: &Config) -> Result<(), StorageError> {
+    let _guard = config_lock();
+    save_config_unlocked(data_dir, cfg)
+}
+
+fn save_config_unlocked(data_dir: &Path, cfg: &Config) -> Result<(), StorageError> {
     let text = toml::to_string_pretty(cfg)?;
     if text.contains("api_key") {
         return Err(StorageError::InvalidConfig(
             "配置中禁止写入访问密钥明文".to_string(),
         ));
     }
-    fs::create_dir_all(data_dir)?;
-    fs::write(config_path(data_dir), text)?;
-    Ok(())
+    crate::write_atomic(&config_path(data_dir), &text)
+}
+
+/// 读-改-写事务：整个过程只持一次配置锁，避免并发写入互相覆盖。
+pub fn update_config<F>(data_dir: &Path, mutate: F) -> Result<Config, StorageError>
+where
+    F: FnOnce(&mut Config),
+{
+    let _guard = config_lock();
+    let mut cfg = load_config_unlocked(data_dir)?;
+    mutate(&mut cfg);
+    cfg.engine = cfg.engine.clamped();
+    save_config_unlocked(data_dir, &cfg)?;
+    Ok(cfg)
 }
 
 pub fn update_preferences(
@@ -275,24 +306,27 @@ pub fn update_preferences(
     reasoning_effort: ReasoningEffort,
     notifications: NotificationsConfig,
 ) -> Result<Config, StorageError> {
-    let mut cfg = load_config(data_dir)?;
+    let _guard = config_lock();
+    let mut cfg = load_config_unlocked(data_dir)?;
     cfg.provider.reasoning_effort = reasoning_effort;
     cfg.notifications = notifications;
-    save_config(data_dir, &cfg)?;
+    save_config_unlocked(data_dir, &cfg)?;
     Ok(cfg)
 }
 
 pub fn update_auto_remember(data_dir: &Path, enabled: bool) -> Result<Config, StorageError> {
-    let mut cfg = load_config(data_dir)?;
+    let _guard = config_lock();
+    let mut cfg = load_config_unlocked(data_dir)?;
     cfg.memory.auto_remember = enabled;
-    save_config(data_dir, &cfg)?;
+    save_config_unlocked(data_dir, &cfg)?;
     Ok(cfg)
 }
 
 pub fn update_last_upload_dir(data_dir: &Path, dir: &str) -> Result<Config, StorageError> {
-    let mut cfg = load_config(data_dir)?;
+    let _guard = config_lock();
+    let mut cfg = load_config_unlocked(data_dir)?;
     cfg.ui.last_upload_dir = Some(dir.to_string());
-    save_config(data_dir, &cfg)?;
+    save_config_unlocked(data_dir, &cfg)?;
     Ok(cfg)
 }
 
@@ -502,6 +536,57 @@ circuit_breaker_limit = 0
         fs::write(config_path(&dir), broken).unwrap();
         let loaded = load_config(&dir).unwrap();
         assert_eq!(loaded.engine, clamped);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_updates_keep_valid_toml_and_leave_no_temp_files() {
+        let dir = temp_dir("concurrent");
+        save_config(&dir, &Config::default()).unwrap();
+
+        let mut handles = Vec::new();
+        for worker in 0..4 {
+            let dir = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                for round in 0..12 {
+                    update_auto_remember(&dir, (worker + round) % 2 == 0).unwrap();
+                    update_last_upload_dir(&dir, &format!("D:\\work-{worker}-{round}")).unwrap();
+                    update_preferences(
+                        &dir,
+                        if round % 2 == 0 {
+                            ReasoningEffort::High
+                        } else {
+                            ReasoningEffort::Low
+                        },
+                        NotificationsConfig {
+                            sound_enabled: round % 2 == 0,
+                            flash_enabled: true,
+                            toast_enabled: false,
+                        },
+                    )
+                    .unwrap();
+                    let cfg = load_config(&dir).unwrap();
+                    assert_eq!(cfg.schema_version, DEFAULT_SCHEMA_VERSION);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let reloaded = load_config(&dir).unwrap();
+        assert!(reloaded.notifications.flash_enabled);
+        assert!(!reloaded.notifications.toast_enabled);
+        let text = fs::read_to_string(config_path(&dir)).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, reloaded);
+
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| name != "config.toml")
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

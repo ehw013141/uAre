@@ -46,6 +46,7 @@ pub fn run() {
                 })),
                 approvals: Arc::new(ApprovalRegistry::new()),
                 path_locks: Arc::new(PathLocks::new()),
+                window_anchors: Mutex::new(std::collections::HashMap::new()),
             });
             tray::setup_tray(app.handle())?;
             tray::refresh_tray(app.handle(), total_unread);
@@ -159,12 +160,14 @@ mod tests {
     fn prompt_for(dir: &Path, conversation: &Conversation) -> (AgentMeta, String) {
         let cfg = load_config(dir).unwrap();
         let agent = agent_for_conversation(dir, conversation).unwrap();
+        let policy = uare_storage::policy::load_policy(dir, &agent.id).unwrap_or_default();
         let prompt = build_system_prompt(
             dir,
             &agent.id,
             cfg.active.onboarding_completed,
             0,
             &cfg.provider.model,
+            &policy,
         )
         .unwrap();
         (agent, prompt)

@@ -8,12 +8,28 @@ pub mod shell;
 pub mod tools;
 pub mod web;
 
+pub use budget::{
+    estimate_history_entry_tokens, estimate_text_tokens, resolve_window_anchor, WindowEntry,
+    WINDOW_LOW_WATER_RATIO,
+};
 pub use client::{
     stream_chat, ChatMessage, ChatRequest, EngineEvent, ErrorAction, ErrorGraceful,
     MessageAttachment, StreamError, StreamOutcome, ToolBridge, ToolCallRequest,
     ToolExecutionResult, ToolExecutor,
 };
 pub use tools::{ApprovalDecision, ToolExecution, ToolSession};
+
+/// LLM 请求共用的全局 HTTP Client：复用连接池，避免每次请求新建 TLS/连接。
+pub(crate) fn shared_llm_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .build()
+            .expect("failed to build shared llm client")
+    })
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {

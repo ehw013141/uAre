@@ -1,10 +1,20 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
 use crate::workspace::{normalize_abs, path_within};
 use crate::{StorageError, Templates};
+
+static POLICY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn policy_lock() -> MutexGuard<'static, ()> {
+    POLICY_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 const DEFAULT_POLICY_TEXT: &str = "scope = \"workspace\"\nenabled_skills = []\n\n[global_policy]\nlist_dir = \"auto\"\nread_file = \"auto\"\nsearch_text = \"auto\"\nfetch_url = \"auto\"\nwrite_file = \"ask\"\ndelete_file = \"ask\"\nrun_shell = \"ask\"\n";
 
@@ -123,6 +133,11 @@ pub fn default_policy_text() -> String {
 }
 
 pub fn load_policy(data_dir: &Path, agent_id: &str) -> Result<AgentPolicy, StorageError> {
+    let _guard = policy_lock();
+    load_policy_unlocked(data_dir, agent_id)
+}
+
+fn load_policy_unlocked(data_dir: &Path, agent_id: &str) -> Result<AgentPolicy, StorageError> {
     let path = policy_path(data_dir, agent_id);
     if !path.is_file() {
         return Ok(AgentPolicy::default());
@@ -139,23 +154,26 @@ pub fn save_policy(
     agent_id: &str,
     policy: &AgentPolicy,
 ) -> Result<(), StorageError> {
-    let path = policy_path(data_dir, agent_id);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&path, toml::to_string(policy)?)?;
-    Ok(())
+    let _guard = policy_lock();
+    save_policy_unlocked(data_dir, agent_id, policy)
+}
+
+fn save_policy_unlocked(
+    data_dir: &Path,
+    agent_id: &str,
+    policy: &AgentPolicy,
+) -> Result<(), StorageError> {
+    let text = toml::to_string(policy)?;
+    crate::write_atomic(&policy_path(data_dir, agent_id), &text)
 }
 
 pub fn ensure_policy(data_dir: &Path, agent_id: &str) -> Result<bool, StorageError> {
+    let _guard = policy_lock();
     let path = policy_path(data_dir, agent_id);
     if path.is_file() {
         return Ok(false);
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&path, default_policy_text())?;
+    crate::write_atomic(&path, &default_policy_text())?;
     Ok(true)
 }
 
@@ -164,9 +182,10 @@ pub fn set_policy_scope(
     agent_id: &str,
     scope: PermissionScope,
 ) -> Result<AgentPolicy, StorageError> {
-    let mut policy = load_policy(data_dir, agent_id)?;
+    let _guard = policy_lock();
+    let mut policy = load_policy_unlocked(data_dir, agent_id)?;
     policy.scope = scope;
-    save_policy(data_dir, agent_id, &policy)?;
+    save_policy_unlocked(data_dir, agent_id, &policy)?;
     Ok(policy)
 }
 
@@ -180,9 +199,10 @@ pub fn allow_tool_always(
             "这个操作不支持「总是允许」。".to_string(),
         ));
     }
-    let mut policy = load_policy(data_dir, agent_id)?;
+    let _guard = policy_lock();
+    let mut policy = load_policy_unlocked(data_dir, agent_id)?;
     policy.global_policy.set_always(tool);
-    save_policy(data_dir, agent_id, &policy)?;
+    save_policy_unlocked(data_dir, agent_id, &policy)?;
     Ok(policy)
 }
 
@@ -190,9 +210,10 @@ pub fn reset_agent_policy_defaults(
     data_dir: &Path,
     agent_id: &str,
 ) -> Result<AgentPolicy, StorageError> {
-    let mut policy = load_policy(data_dir, agent_id)?;
+    let _guard = policy_lock();
+    let mut policy = load_policy_unlocked(data_dir, agent_id)?;
     policy.global_policy = GlobalPolicy::default();
-    save_policy(data_dir, agent_id, &policy)?;
+    save_policy_unlocked(data_dir, agent_id, &policy)?;
     Ok(policy)
 }
 
@@ -201,9 +222,10 @@ pub fn set_enabled_skills(
     agent_id: &str,
     enabled_skills: &[String],
 ) -> Result<AgentPolicy, StorageError> {
-    let mut policy = load_policy(data_dir, agent_id)?;
+    let _guard = policy_lock();
+    let mut policy = load_policy_unlocked(data_dir, agent_id)?;
     policy.enabled_skills = enabled_skills.to_vec();
-    save_policy(data_dir, agent_id, &policy)?;
+    save_policy_unlocked(data_dir, agent_id, &policy)?;
     Ok(policy)
 }
 
@@ -368,6 +390,64 @@ mod tests {
             &dir,
             Path::new("D:/somewhere/else.txt")
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_policy_updates_keep_valid_toml_and_no_temp_files() {
+        let dir = temp_dir("concurrent");
+        ensure_policy(&dir, "default").unwrap();
+
+        let mut handles = Vec::new();
+        {
+            let dir = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                for round in 0..15 {
+                    let scope = if round % 2 == 0 {
+                        PermissionScope::Global
+                    } else {
+                        PermissionScope::Workspace
+                    };
+                    set_policy_scope(&dir, "default", scope).unwrap();
+                }
+            }));
+        }
+        {
+            let dir = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..15 {
+                    allow_tool_always(&dir, "default", "run_shell").unwrap();
+                    allow_tool_always(&dir, "default", "write_file").unwrap();
+                }
+            }));
+        }
+        {
+            let dir = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                for round in 0..15 {
+                    set_enabled_skills(&dir, "default", &[format!("skill-{round}")]).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let reloaded = load_policy(&dir, "default").unwrap();
+        assert_eq!(reloaded.global_policy.run_shell, ToolPolicyAction::Auto);
+        assert_eq!(reloaded.global_policy.write_file, ToolPolicyAction::Auto);
+        assert_eq!(reloaded.enabled_skills.len(), 1);
+        let text = fs::read_to_string(policy_path(&dir, "default")).unwrap();
+        let parsed: AgentPolicy = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, reloaded);
+
+        let agent_dir = dir.join("agents").join("default");
+        let leftovers: Vec<String> = fs::read_dir(&agent_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| name != "policy.toml")
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -23,9 +23,11 @@ fn read_optional(path: &Path) -> String {
         .to_string()
 }
 
-fn permission_section(data_dir: &Path, agent_id: &str) -> String {
-    let policy = uare_storage::policy::load_policy(data_dir, agent_id)
-        .unwrap_or_else(|_| uare_storage::policy::AgentPolicy::default());
+fn permission_section(
+    data_dir: &Path,
+    agent_id: &str,
+    policy: &uare_storage::policy::AgentPolicy,
+) -> String {
     let workspace = uare_storage::workspace::workspace_dir(data_dir, agent_id);
     let resolved = fs::canonicalize(&workspace).unwrap_or(workspace);
     let workspace_text = uare_storage::workspace::display_path(&resolved);
@@ -48,8 +50,7 @@ fn permission_section(data_dir: &Path, agent_id: &str) -> String {
     format!("# 文件权限\n\n当前权限模式：{mode_text}\n专属工作区：{workspace_text}\n{shell_hint}")
 }
 
-fn skills_section(data_dir: &Path, agent_id: &str) -> Option<String> {
-    let policy = uare_storage::policy::load_policy(data_dir, agent_id).ok()?;
+fn skills_section(data_dir: &Path, policy: &uare_storage::policy::AgentPolicy) -> Option<String> {
     if policy.enabled_skills.is_empty() {
         return None;
     }
@@ -80,6 +81,7 @@ pub fn build_system_prompt(
     onboarding_completed: bool,
     user_message_count: i64,
     model: &str,
+    policy: &uare_storage::policy::AgentPolicy,
 ) -> Result<String, EngineError> {
     if !safe_agent_id(agent_id) {
         return Err(EngineError::Prompt("伙伴标识不合法。".to_string()));
@@ -96,31 +98,29 @@ pub fn build_system_prompt(
     }
 
     let mut sections = vec![soul];
-    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    sections.push(format!("# 当前日期\n\n今天是 {today}。"));
-    let memory = read_optional(&root.join("MEMORY.md"));
-    if !memory.is_empty() {
-        sections.push(format!(
-            "# 长期记忆\n\n以下内容供你自然参考，不要逐条复述：\n\n{memory}"
-        ));
-    }
-
-    if agent_id == "default" && !onboarding_completed && user_message_count < ONBOARDING_THRESHOLD {
-        let onboarding = read_optional(&root.join("onboarding.md"));
-        if !onboarding.is_empty() {
-            sections.push(format!("# 新手引导（当前阶段有效）\n\n{onboarding}"));
-        }
-    }
-
     let model_name = if model.trim().is_empty() {
         "未知模型"
     } else {
         model.trim()
     };
     sections.push(format!("当前运行在 uAre 桌面端，底层模型为：{model_name}"));
-    sections.push(permission_section(data_dir, agent_id));
-    if let Some(skills) = skills_section(data_dir, agent_id) {
+    sections.push(permission_section(data_dir, agent_id, policy));
+    if let Some(skills) = skills_section(data_dir, policy) {
         sections.push(skills);
+    }
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    sections.push(format!("# 当前日期\n\n今天是 {today}。"));
+    if agent_id == "default" && !onboarding_completed && user_message_count < ONBOARDING_THRESHOLD {
+        let onboarding = read_optional(&root.join("onboarding.md"));
+        if !onboarding.is_empty() {
+            sections.push(format!("# 新手引导（当前阶段有效）\n\n{onboarding}"));
+        }
+    }
+    let memory = read_optional(&root.join("MEMORY.md"));
+    if !memory.is_empty() {
+        sections.push(format!(
+            "# 长期记忆\n\n以下内容供你自然参考，不要逐条复述：\n\n{memory}"
+        ));
     }
 
     Ok(sections.join("\n\n---\n\n"))
@@ -149,15 +149,26 @@ mod tests {
         dir
     }
 
+    fn build(
+        dir: &Path,
+        agent_id: &str,
+        completed: bool,
+        count: i64,
+        model: &str,
+    ) -> Result<String, EngineError> {
+        let policy = uare_storage::policy::load_policy(dir, agent_id).unwrap_or_default();
+        build_system_prompt(dir, agent_id, completed, count, model, &policy)
+    }
+
     #[test]
     fn includes_soul_memory_and_onboarding_for_first_three_messages() {
         let dir = temp_dir("onboarding");
-        let prompt = build_system_prompt(&dir, "default", false, 0, "deepseek-flash").unwrap();
+        let prompt = build(&dir, "default", false, 0, "deepseek-flash").unwrap();
         assert!(prompt.contains("我是小芽"));
         assert!(prompt.contains("对方喜欢简短回复"));
         assert!(prompt.contains("第一轮问候"));
 
-        let third = build_system_prompt(&dir, "default", false, 2, "deepseek-flash").unwrap();
+        let third = build(&dir, "default", false, 2, "deepseek-flash").unwrap();
         assert!(third.contains("第一轮问候"));
 
         let _ = fs::remove_dir_all(&dir);
@@ -168,15 +179,14 @@ mod tests {
         let dir = temp_dir("complete");
         let mut completed = false;
         for round in 0..3 {
-            let prompt =
-                build_system_prompt(&dir, "default", completed, round, "deepseek-flash").unwrap();
+            let prompt = build(&dir, "default", completed, round, "deepseek-flash").unwrap();
             assert!(prompt.contains("第一轮问候"), "round {round} should inject");
             if completes_onboarding("default", completed, round) {
                 completed = true;
             }
         }
         assert!(completed);
-        let after = build_system_prompt(&dir, "default", completed, 3, "deepseek-flash").unwrap();
+        let after = build(&dir, "default", completed, 3, "deepseek-flash").unwrap();
         assert!(!after.contains("第一轮问候"));
         assert!(!completes_onboarding("default", completed, 3));
         assert!(!completes_onboarding("xiaoman", false, 10));
@@ -186,11 +196,11 @@ mod tests {
     #[test]
     fn onboarding_retires_after_threshold_or_when_completed() {
         let dir = temp_dir("retire");
-        let after_three = build_system_prompt(&dir, "default", false, 3, "deepseek-flash").unwrap();
+        let after_three = build(&dir, "default", false, 3, "deepseek-flash").unwrap();
         assert!(!after_three.contains("第一轮问候"));
         assert!(after_three.contains("我是小芽"));
 
-        let completed = build_system_prompt(&dir, "default", true, 0, "deepseek-flash").unwrap();
+        let completed = build(&dir, "default", true, 0, "deepseek-flash").unwrap();
         assert!(!completed.contains("第一轮问候"));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -201,17 +211,17 @@ mod tests {
         fs::create_dir_all(dir.join("agents/xiaoman")).unwrap();
         fs::write(dir.join("agents/xiaoman/SOUL.md"), "我是小满").unwrap();
         fs::write(dir.join("agents/xiaoman/onboarding.md"), "不该出现").unwrap();
-        let prompt = build_system_prompt(&dir, "xiaoman", false, 0, "gpt-4o-mini").unwrap();
+        let prompt = build(&dir, "xiaoman", false, 0, "gpt-4o-mini").unwrap();
         assert!(prompt.contains("我是小满"));
         assert!(!prompt.contains("不该出现"));
-        assert!(build_system_prompt(&dir, "../evil", false, 0, "gpt-4o-mini").is_err());
+        assert!(build(&dir, "../evil", false, 0, "gpt-4o-mini").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn system_prompt_ends_with_current_model_metadata() {
+    fn system_prompt_layers_cold_to_hot_with_memory_last() {
         let dir = temp_dir("model");
-        let prompt = build_system_prompt(&dir, "default", true, 5, "deepseek-chat").unwrap();
+        let prompt = build(&dir, "default", true, 5, "deepseek-chat").unwrap();
         assert!(prompt.contains("当前运行在 uAre 桌面端，底层模型为：deepseek-chat"));
         assert!(prompt.contains("deepseek-chat"));
         assert!(prompt.contains("# 文件权限"));
@@ -229,9 +239,10 @@ mod tests {
             uare_storage::policy::PermissionScope::Global,
         )
         .unwrap();
-        let prompt = build_system_prompt(&dir, "default", true, 5, "deepseek-chat").unwrap();
+        let prompt = build(&dir, "default", true, 5, "deepseek-chat").unwrap();
         assert!(prompt.contains("当前权限模式：全局可见"));
-        assert!(prompt.ends_with("专属工作区：") || prompt.contains("专属工作区："));
+        assert!(prompt.contains("专属工作区："));
+        assert!(prompt.ends_with("对方喜欢简短回复") || prompt.ends_with("长期记忆"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -252,17 +263,20 @@ mod tests {
             "---\nname: disabled\ndescription: 没启用\n---\nbody\n",
         )
         .unwrap();
-        let before = build_system_prompt(&dir, "default", true, 5, "deepseek-chat").unwrap();
+        let before = build(&dir, "default", true, 5, "deepseek-chat").unwrap();
         assert!(!before.contains("已启用的技能"));
 
         uare_storage::policy::set_enabled_skills(&dir, "default", &["writer".to_string()]).unwrap();
-        let prompt = build_system_prompt(&dir, "default", true, 5, "deepseek-chat").unwrap();
+        let prompt = build(&dir, "default", true, 5, "deepseek-chat").unwrap();
         assert!(prompt.contains("# 已启用的技能"));
         assert!(prompt.contains("- writer: 把草稿改顺"));
         assert!(prompt.contains("read_skill"));
         assert!(!prompt.contains("SECRET_BODY"));
         assert!(!prompt.contains("disabled"));
-        assert!(prompt.ends_with("- writer: 把草稿改顺"));
+        assert!(prompt.contains("- writer: 把草稿改顺"));
+        let skill_at = prompt.find("# 已启用的技能").unwrap();
+        let memory_at = prompt.find("# 长期记忆").unwrap();
+        assert!(skill_at < memory_at);
         let _ = fs::remove_dir_all(&dir);
     }
 }

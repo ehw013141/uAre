@@ -16,6 +16,9 @@ use uare_engine::memory_extractor::{extract_ops, should_extract};
 use uare_engine::prompt::{build_system_prompt, completes_onboarding};
 use uare_engine::tools::ToolSession;
 use uare_engine::{
+    estimate_history_entry_tokens, estimate_text_tokens, resolve_window_anchor, WindowEntry,
+};
+use uare_engine::{
     stream_chat, ApprovalDecision, ChatMessage, ChatRequest, EngineEvent, ErrorAction,
     ErrorGraceful, MessageAttachment, ToolBridge, ToolCallRequest, ToolExecution,
     ToolExecutionResult, ToolExecutor,
@@ -37,8 +40,8 @@ use uare_storage::skills::{self, SkillMeta};
 use uare_storage::soul_templates::{self, SoulTemplate};
 use uare_storage::workspace::{display_path, ensure_workspace};
 use uare_storage::{
-    bootstrap_app, load_config, save_config, test_and_save_provider as storage_test_and_save,
-    update_auto_remember as storage_update_auto_remember,
+    bootstrap_app, load_config, test_and_save_provider as storage_test_and_save,
+    update_auto_remember as storage_update_auto_remember, update_config,
     update_last_upload_dir as storage_update_last_upload_dir,
     update_preferences as storage_update_preferences, vault, AgentMeta, AppPaths, Config,
     NotificationsConfig, ProviderConfig, ProviderInput, ReasoningEffort, StorageError,
@@ -121,6 +124,7 @@ pub struct SendAck {
     conversation_id: String,
     generation_id: u64,
     conversation: Option<Conversation>,
+    user_message: Option<Message>,
 }
 
 #[derive(Clone, Serialize)]
@@ -160,6 +164,7 @@ struct PreparedGeneration {
     flash_enabled: bool,
     sound_enabled: bool,
     trigger_memory: bool,
+    user_message: Option<Message>,
 }
 
 pub(crate) fn emit_stream(app: &AppHandle, event: StreamEvent) {
@@ -177,15 +182,23 @@ fn emit_unread_cleared(app: &AppHandle, conversation_id: &str, total_unread: i64
 }
 
 #[tauri::command]
-pub fn stage_attachment_file(path: String) -> Result<StagedAttachment, String> {
+pub async fn stage_attachment_file(path: String) -> Result<StagedAttachment, String> {
     let paths = AppPaths::resolve();
-    attachments::stage_file(&paths.data_dir, Path::new(&path)).map_err(msg)
+    tokio::task::spawn_blocking(move || {
+        attachments::stage_file(&paths.data_dir, Path::new(&path)).map_err(msg)
+    })
+    .await
+    .map_err(|_| "附件处理意外中断，请重试。".to_string())?
 }
 
 #[tauri::command]
-pub fn stage_pasted_image(data_url: String) -> Result<StagedAttachment, String> {
+pub async fn stage_pasted_image(data_url: String) -> Result<StagedAttachment, String> {
     let paths = AppPaths::resolve();
-    attachments::stage_data_url(&paths.data_dir, &data_url).map_err(msg)
+    tokio::task::spawn_blocking(move || {
+        attachments::stage_data_url(&paths.data_dir, &data_url).map_err(msg)
+    })
+    .await
+    .map_err(|_| "图片处理意外中断，请重试。".to_string())?
 }
 
 #[derive(Serialize)]
@@ -288,7 +301,7 @@ pub async fn pick_and_stage_attachments(
 }
 
 #[tauri::command]
-pub fn read_attachment_preview(
+pub async fn read_attachment_preview(
     state: State<'_, crate::AppState>,
     attachment_id: String,
 ) -> Result<String, String> {
@@ -298,7 +311,11 @@ pub fn read_attachment_preview(
         .get_attachment(&attachment_id)
         .map_err(msg)?
         .ok_or_else(|| "这张图片已经找不到了。".to_string())?;
-    attachments::read_attachment_data_url(&paths.data_dir, &item).map_err(msg)
+    tokio::task::spawn_blocking(move || {
+        attachments::read_attachment_data_url(&paths.data_dir, &item).map_err(msg)
+    })
+    .await
+    .map_err(|_| "预览读取意外中断，请重试。".to_string())?
 }
 
 fn memory_state(data_dir: &Path, agent_id: &str) -> Result<MemoryStateView, String> {
@@ -587,9 +604,9 @@ pub fn create_conversation(
         .create_conversation(&agent.id, &agent.name, &agent.greeting)
         .map_err(msg)?;
     if cfg.active.agent_id != agent.id {
-        let mut next = cfg;
-        next.active.agent_id = agent.id.clone();
-        let _ = save_config(&paths.data_dir, &next);
+        let _ = update_config(&paths.data_dir, |next| {
+            next.active.agent_id = agent.id.clone();
+        });
     }
     Ok(conversation)
 }
@@ -624,15 +641,18 @@ pub fn set_conversation_pinned(
 }
 
 #[tauri::command]
-pub fn fork_conversation(
+pub async fn fork_conversation(
     state: State<'_, crate::AppState>,
     conversation_id: String,
     message_id: i64,
 ) -> Result<Conversation, String> {
-    state
-        .db
-        .fork_conversation(&conversation_id, message_id)
-        .map_err(msg)
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        db.fork_conversation(&conversation_id, message_id)
+            .map_err(msg)
+    })
+    .await
+    .map_err(|_| "分支创建意外中断，请重试。".to_string())?
 }
 
 #[tauri::command]
@@ -643,6 +663,11 @@ pub fn delete_conversation(
 ) -> Result<bool, String> {
     state.registry.mark_deleting(&conversation_id);
     state.approvals.deny_conversation(&conversation_id);
+    state
+        .window_anchors
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(&conversation_id);
     let removed = state
         .db
         .delete_conversation(&conversation_id)
@@ -709,22 +734,20 @@ pub fn hide_to_tray(app: AppHandle) -> Result<(), String> {
 pub async fn set_sidebar_collapsed(window: WebviewWindow, collapsed: bool) -> Result<(), String> {
     let target = if collapsed { 420.0 } else { 630.0 };
     let scale = window.scale_factor().unwrap_or(1.0);
-    let current = window
+    let current_height = window
         .inner_size()
-        .map(|size| size.width as f64 / scale)
-        .unwrap_or(target);
-    let steps = 8;
-    for step in 1..=steps {
-        let progress = step as f64 / steps as f64;
-        let eased = 1.0 - (1.0 - progress) * (1.0 - progress);
-        let width = current + (target - current) * eased;
-        window
-            .set_size(tauri::Size::Logical(tauri::LogicalSize::new(width, 640.0)))
-            .map_err(|_| "调整窗口大小失败，请稍后再试。".to_string())?;
-        if step < steps {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
+        .map(|size| size.height as f64 / scale)
+        .unwrap_or(640.0);
+    let height = if current_height.is_finite() {
+        current_height.max(520.0)
+    } else {
+        640.0
+    };
+    window
+        .set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+            target, height,
+        )))
+        .map_err(|_| "调整窗口大小失败，请稍后再试。".to_string())?;
     Ok(())
 }
 
@@ -817,7 +840,7 @@ struct ToolRuntimeContext {
     generation_id: u64,
     agent_id: String,
     agent_name: String,
-    session: Arc<Mutex<ToolSession>>,
+    session: ToolSession,
     cancel: CancellationToken,
     session_write_allowed: Arc<AtomicBool>,
     flash_enabled: bool,
@@ -853,10 +876,7 @@ impl ToolRuntimeContext {
 
     async fn run(&self, call: ToolCallRequest) -> ToolExecutionResult {
         let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
-        let plan = {
-            let session = self.session.lock().unwrap_or_else(|err| err.into_inner());
-            session.plan(&call.name, &args)
-        };
+        let plan = self.session.plan(&call.name, &args);
         let running_text = running_summary(&call.name, &plan.target_path);
         let call_id = match self.db.add_tool_call(
             &self.conversation_id,
@@ -969,27 +989,10 @@ impl ToolRuntimeContext {
                 audit: None,
             },
             None => {
-                let session = self.session.clone();
-                let name = call.name.clone();
-                let args = args.clone();
-                let always = always_tool.clone();
-                tokio::task::spawn_blocking(move || {
-                    let mut session = session.lock().unwrap_or_else(|err| err.into_inner());
-                    if let Some(tool) = always.as_deref() {
-                        session.allow_always(tool);
-                    }
-                    session.execute(&name, &args)
-                })
-                .await
-                .unwrap_or_else(|_| ToolExecution {
-                    tool_name: call.name.clone(),
-                    target_path: String::new(),
-                    status: "failed".to_string(),
-                    summary: "执行中断".to_string(),
-                    detail_text: None,
-                    content: "工具执行意外中断，请稍后再试。".to_string(),
-                    audit: None,
-                })
+                if let Some(tool) = always_tool.as_deref() {
+                    self.session.allow_always(tool);
+                }
+                self.session.execute(&call.name, args.clone()).await
             }
         };
         if let Some(audit) = &execution.audit {
@@ -1030,12 +1033,21 @@ impl ToolRuntimeContext {
                 warning: None,
             },
         ));
-        let session = self.session.lock().unwrap_or_else(|err| err.into_inner());
-        session.execution_result(execution)
+        self.session.execution_result(execution)
     }
 }
 
 impl ToolExecutor for ToolRuntimeContext {
+    fn is_parallel_safe(&self, name: &str) -> bool {
+        if !matches!(
+            name,
+            "list_dir" | "read_file" | "search_text" | "fetch_url" | "read_skill"
+        ) {
+            return false;
+        }
+        !self.session.policy().needs_approval(name)
+    }
+
     fn execute<'a>(
         &'a self,
         call: ToolCallRequest,
@@ -1094,6 +1106,7 @@ fn prepare_generation(
     };
     let generation_id = reservation.generation_id;
 
+    let mut inserted_user_id: Option<i64> = None;
     if let Some(text) = new_user_text {
         let inserted = state
             .db
@@ -1117,14 +1130,17 @@ fn prepare_generation(
                 return Err(graceful(err));
             }
         }
+        inserted_user_id = Some(message.id);
     }
 
+    let policy = load_policy(data_dir, &agent.id).unwrap_or_default();
     let system_prompt = match build_system_prompt(
         data_dir,
         &agent.id,
         cfg.active.onboarding_completed,
         prior_user_count,
         &cfg.provider.model,
+        &policy,
     ) {
         Ok(prompt) => prompt,
         Err(err) => {
@@ -1140,9 +1156,9 @@ fn prepare_generation(
     if new_user_text.is_some()
         && completes_onboarding(&agent.id, cfg.active.onboarding_completed, prior_user_count)
     {
-        let mut next = cfg.clone();
-        next.active.onboarding_completed = true;
-        let _ = save_config(data_dir, &next);
+        let _ = update_config(data_dir, |next| {
+            next.active.onboarding_completed = true;
+        });
     }
 
     let history = match state.db.messages(conversation_id) {
@@ -1151,6 +1167,73 @@ fn prepare_generation(
             state.registry.finish(conversation_id, generation_id);
             return Err(graceful(err));
         }
+    };
+    let user_message =
+        inserted_user_id.and_then(|id| history.iter().find(|item| item.id == id).cloned());
+    let anchor = {
+        let user_positions: Vec<usize> = history
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.role == "user")
+            .map(|(idx, _)| idx)
+            .collect();
+        let active_from = user_positions.len().saturating_sub(3);
+        let recent_users: HashSet<usize> = user_positions[active_from..].iter().copied().collect();
+        let entries: Vec<WindowEntry> = history
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let attach_text_cost: usize = item
+                    .attachments
+                    .iter()
+                    .filter(|record| record.kind != "image")
+                    .map(|record| {
+                        record
+                            .extracted_text
+                            .as_deref()
+                            .map(estimate_text_tokens)
+                            .unwrap_or(0)
+                    })
+                    .sum();
+                let image_attachments = item
+                    .attachments
+                    .iter()
+                    .filter(|record| record.kind == "image")
+                    .count();
+                let images_active = item.role == "user" && recent_users.contains(&idx);
+                WindowEntry {
+                    id: item.id,
+                    cost: estimate_history_entry_tokens(
+                        &item.content,
+                        attach_text_cost,
+                        image_attachments,
+                        images_active,
+                    ),
+                    is_user: item.role == "user",
+                }
+            })
+            .collect();
+        let budget = cfg
+            .engine
+            .max_context_tokens
+            .saturating_sub(estimate_text_tokens(&system_prompt) + 8);
+        let mut anchors = state
+            .window_anchors
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let previous = anchors.get(conversation_id).copied();
+        let next = resolve_window_anchor(&entries, previous, budget);
+        if let Some(id) = next {
+            anchors.insert(conversation_id.to_string(), id);
+        }
+        next
+    };
+    let history: Vec<Message> = match anchor {
+        Some(from_id) => history
+            .into_iter()
+            .filter(|item| item.id >= from_id)
+            .collect(),
+        None => history,
     };
     let mut messages = vec![ChatMessage {
         role: "system".to_string(),
@@ -1191,7 +1274,6 @@ fn prepare_generation(
         });
     }
 
-    let policy = load_policy(data_dir, &agent.id).unwrap_or_default();
     let _ = ensure_workspace(data_dir, &agent.id);
     let tool_session = ToolSession::new(
         data_dir.clone(),
@@ -1210,7 +1292,7 @@ fn prepare_generation(
         generation_id,
         agent_id: agent.id.clone(),
         agent_name: agent.name.clone(),
-        session: Arc::new(Mutex::new(tool_session)),
+        session: tool_session,
         cancel: reservation.cancel_token.clone(),
         session_write_allowed: Arc::new(AtomicBool::new(false)),
         flash_enabled: cfg.notifications.flash_enabled,
@@ -1234,6 +1316,7 @@ fn prepare_generation(
         flash_enabled: cfg.notifications.flash_enabled,
         sound_enabled: cfg.notifications.sound_enabled,
         trigger_memory: new_user_text.is_some(),
+        user_message,
     })
 }
 
@@ -1282,6 +1365,7 @@ async fn run_generation_task(app: AppHandle, prepared: PreparedGeneration) {
         flash_enabled,
         sound_enabled,
         trigger_memory,
+        user_message: _,
     } = prepared;
 
     emit_stream(&app, StreamEvent::started(&conversation_id, generation_id));
@@ -1624,12 +1708,14 @@ pub async fn send_message(
     let ids = attachment_ids.unwrap_or_default();
     let prepared = prepare_generation(&app, &state, &conversation_id, Some(&text), &ids)?;
     let generation_id = prepared.generation_id;
+    let user_message = prepared.user_message.clone();
     let conversation = state.db.get_conversation(&conversation_id).ok().flatten();
     spawn_generation(&app, prepared);
     Ok(SendAck {
         conversation_id,
         generation_id,
         conversation,
+        user_message,
     })
 }
 
@@ -1658,5 +1744,6 @@ pub async fn retry_reply(
         conversation_id,
         generation_id,
         conversation,
+        user_message: None,
     })
 }

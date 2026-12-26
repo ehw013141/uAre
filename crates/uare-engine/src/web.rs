@@ -1,4 +1,5 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -68,30 +69,58 @@ pub fn validate_url(raw: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-fn resolve_public_addrs(url: &Url) -> Result<(String, Vec<SocketAddr>), String> {
-    let host_raw = url.host_str().ok_or_else(blocked_host_error)?;
-    let host_text = host_raw
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_string();
-    let port = url.port_or_known_default().unwrap_or(80);
-    if let Ok(ip) = host_text.parse::<IpAddr>() {
-        if is_blocked_ip(ip) {
-            return Err(blocked_host_error());
-        }
-        return Ok((host_text, vec![SocketAddr::new(ip, port)]));
-    }
-    let addrs: Vec<SocketAddr> = (host_text.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|_| "找不到这个网站的服务器，请检查网址后重试。".to_string())?
-        .collect();
+fn public_addrs(addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, String> {
     if addrs.is_empty() {
         return Err("找不到这个网站的服务器，请检查网址后重试。".to_string());
     }
     if addrs.iter().any(|addr| is_blocked_ip(addr.ip())) {
         return Err(blocked_host_error());
     }
-    Ok((host_text, addrs))
+    Ok(addrs)
+}
+
+/// 传输层 DNS 解析守卫：域名解析结果在建连前统一校验，全部非公网或含内网地址即拒绝，
+/// 防止 DNS Rebinding 绕过 `validate_url` 的字面量 IP 检查。
+#[derive(Debug)]
+struct SafePublicResolver;
+
+impl reqwest::dns::Resolve for SafePublicResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?
+                .collect();
+            let checked = public_addrs(resolved)
+                .map_err(|msg| -> Box<dyn std::error::Error + Send + Sync> { msg.into() })?;
+            let iter: Box<dyn Iterator<Item = SocketAddr> + Send> = Box::new(checked.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn web_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        let builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
+            .connect_timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
+            .dns_resolver(Arc::new(SafePublicResolver));
+        builder.build().expect("failed to build web client")
+    })
+}
+
+fn check_literal_host(url: &Url) -> Result<(), String> {
+    let host_raw = url.host_str().ok_or_else(blocked_host_error)?;
+    let host_text = host_raw.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host_text.parse::<IpAddr>() {
+        if is_blocked_ip(ip) {
+            return Err(blocked_host_error());
+        }
+    }
+    Ok(())
 }
 
 fn remove_blocks(html: &str) -> String {
@@ -186,27 +215,38 @@ fn cancel_error() -> String {
     "已停止抓取网页。".to_string()
 }
 
+/// 底层错误链（如自定义 DNS 解析器返回的内网拦截）是否携带指定文案。
+fn error_chain_mentions(err: &reqwest::Error, needle: &str) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(item) = current {
+        if item.to_string().contains(needle) || format!("{item:?}").contains(needle) {
+            return true;
+        }
+        current = item.source();
+    }
+    false
+}
+
 async fn fetch_page(start: &str, cancel: &CancellationToken) -> Result<FetchedPage, String> {
     let mut current = validate_url(start)?;
+    let client = web_client();
     for hop in 0..=MAX_REDIRECTS {
-        let (host_text, addrs) = resolve_public_addrs(&current)?;
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
-            .connect_timeout(Duration::from_secs(FETCH_TIMEOUT_SECS));
-        if host_text.parse::<IpAddr>().is_err() {
-            builder = builder.resolve(&host_text, addrs[0]);
-        }
-        let client = builder
-            .build()
-            .map_err(|_| "网页抓取准备失败，请稍后再试。".to_string())?;
+        check_literal_host(&current)?;
+        let host_text = current
+            .host_str()
+            .ok_or_else(blocked_host_error)?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
         let response = tokio::select! {
             _ = cancel.cancelled() => return Err(cancel_error()),
             result = client
                 .get(current.clone())
                 .header(reqwest::header::USER_AGENT, "uAre/0.1")
                 .send() => result.map_err(|err| {
-                    if err.is_timeout() {
+                    if error_chain_mentions(&err, &blocked_host_error()) {
+                        blocked_host_error()
+                    } else if err.is_timeout() {
                         "网页打开超时了，请稍后再试。".to_string()
                     } else {
                         "网页打不开，请检查网络或网址后重试。".to_string()
@@ -279,21 +319,12 @@ async fn fetch_page(start: &str, cancel: &CancellationToken) -> Result<FetchedPa
     Err("这个网页跳转次数太多，看不了。".to_string())
 }
 
-pub fn fetch_url(url: &str, cancel: Option<&CancellationToken>) -> Result<FetchedPage, String> {
-    let url = url.to_string();
+pub async fn fetch_url(
+    url: &str,
+    cancel: Option<&CancellationToken>,
+) -> Result<FetchedPage, String> {
     let cancel = cancel.cloned().unwrap_or_default();
-    std::thread::scope(|scope| {
-        let handle = scope.spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|_| "网页抓取启动失败，请稍后再试。".to_string())?;
-            runtime.block_on(fetch_page(&url, &cancel))
-        });
-        handle
-            .join()
-            .unwrap_or_else(|_| Err("网页抓取意外中断，请稍后再试。".to_string()))
-    })
+    fetch_page(url, &cancel).await
 }
 
 #[cfg(test)]
@@ -338,6 +369,18 @@ mod tests {
     }
 
     #[test]
+    fn transport_resolver_rejects_loopback_and_private_mixed_results() {
+        let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let private: SocketAddr = "192.168.1.10:0".parse().unwrap();
+        let public: SocketAddr = "93.184.216.34:0".parse().unwrap();
+        assert!(public_addrs(vec![loopback]).is_err());
+        assert!(public_addrs(vec![private]).is_err());
+        assert!(public_addrs(vec![public, loopback]).is_err());
+        assert!(public_addrs(vec![public]).is_ok());
+        assert!(public_addrs(Vec::new()).is_err());
+    }
+
+    #[test]
     fn validate_url_only_allows_http_and_https() {
         assert!(validate_url("https://example.com/a").is_ok());
         assert!(validate_url("http://example.com").is_ok());
@@ -362,6 +405,12 @@ mod tests {
         assert!(text.contains("end"));
         assert!(!text.contains("  "));
         assert!(!text.contains('<'));
+    }
+
+    #[tokio::test]
+    async fn fetch_url_blocks_localhost_and_surfaces_private_host_message() {
+        let err = fetch_url("http://localhost:1", None).await.unwrap_err();
+        assert_eq!(err, "这个地址指向本机或内网，不能访问。");
     }
 
     #[test]

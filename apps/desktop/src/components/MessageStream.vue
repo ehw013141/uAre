@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, reactive, ref, watch } from "vue";
+import { nextTick, onUnmounted, reactive, ref, watch } from "vue";
 import { api, type AgentMeta, type AttachmentRecord, type ApprovalDecision, type GenerationPhase, type MemoryRevision, type PendingApproval } from "../api";
 import { avatarColor, phaseText, type Bubble } from "../composables/useChatRuntime";
 import { renderMarkdown } from "../markdown";
@@ -26,6 +26,12 @@ const scrollRef = ref<HTMLElement | null>(null);
 const stickToBottom = ref(true);
 const previews = reactive<Record<string, string>>({});
 const lightbox = ref<string | null>(null);
+// 静态气泡的 Markdown 结果缓存：key -> { raw, html }
+const markdownCache = new Map<string, { raw: string; html: string }>();
+// 流式气泡的节流渲染结果
+const streamHtml = reactive<Record<string, string>>({});
+let scrollRaf: number | null = null;
+let streamRaf: number | null = null;
 
 function onScroll() {
   const el = scrollRef.value;
@@ -39,6 +45,50 @@ async function scrollToBottom(force = false) {
   if (stickToBottom.value && scrollRef.value) {
     scrollRef.value.scrollTop = scrollRef.value.scrollHeight;
   }
+}
+
+function scheduleScrollToBottom() {
+  if (scrollRaf !== null) return;
+  scrollRaf = requestAnimationFrame(() => {
+    scrollRaf = null;
+    void scrollToBottom();
+  });
+}
+
+function bubbleHtml(message: Bubble): string {
+  if (message.streaming) return streamHtml[message.key] ?? "";
+  const cached = markdownCache.get(message.key);
+  if (cached && cached.raw === message.content) return cached.html;
+  const html = renderMarkdown(message.content);
+  markdownCache.set(message.key, { raw: message.content, html });
+  return html;
+}
+
+function syncStreamingHtml() {
+  const active = new Set<string>();
+  for (const message of props.messages) {
+    if (!message.streaming) continue;
+    active.add(message.key);
+    if (!message.content) continue;
+    streamHtml[message.key] = renderMarkdown(message.content);
+  }
+  for (const key of Object.keys(streamHtml)) {
+    if (!active.has(key)) delete streamHtml[key];
+  }
+}
+
+function scheduleStreamRender() {
+  if (streamRaf !== null) return;
+  streamRaf = requestAnimationFrame(() => {
+    streamRaf = null;
+    syncStreamingHtml();
+  });
+}
+
+function cancelStreamRender() {
+  if (streamRaf === null) return;
+  cancelAnimationFrame(streamRaf);
+  streamRaf = null;
 }
 
 function loadPreviews() {
@@ -67,17 +117,44 @@ watch(
   () => props.conversationId,
   () => {
     lightbox.value = null;
+    markdownCache.clear();
+    cancelStreamRender();
+    syncStreamingHtml();
     void scrollToBottom(true);
   },
 );
 
 watch(
-  () => props.messages,
+  () => [props.conversationId, props.messages.length] as const,
   () => {
     loadPreviews();
-    void scrollToBottom();
   },
-  { deep: true, immediate: true },
+  { immediate: true },
+);
+
+watch(
+  () => {
+    const last = props.messages[props.messages.length - 1];
+    if (!last) return null;
+    return [last.key, last.content.length, last.tools?.length ?? 0, last.streaming ? 1 : 0] as const;
+  },
+  () => {
+    const last = props.messages[props.messages.length - 1];
+    if (last?.streaming) {
+      if (last.content && !streamHtml[last.key]) {
+        // 首字到达：同步渲染一次，避免等下一帧 rAF 时气泡空白一帧
+        syncStreamingHtml();
+      } else {
+        scheduleStreamRender();
+      }
+    } else {
+      // 流结束：取消未跑的帧，立刻同步最终文本对应的渲染结果
+      cancelStreamRender();
+      syncStreamingHtml();
+    }
+    scheduleScrollToBottom();
+  },
+  { immediate: true },
 );
 
 watch(
@@ -86,6 +163,14 @@ watch(
     void scrollToBottom();
   },
 );
+
+onUnmounted(() => {
+  if (scrollRaf !== null) {
+    cancelAnimationFrame(scrollRaf);
+    scrollRaf = null;
+  }
+  cancelStreamRender();
+});
 
 async function onContentClick(event: MouseEvent) {
   const target = event.target as HTMLElement | null;
@@ -163,7 +248,7 @@ defineExpose({ scrollToBottom });
             <div
               class="min-w-0 max-w-full rounded-[var(--radius-md)] rounded-tl-[4px] border border-line bg-white px-3.5 py-2.5 text-[14px] leading-relaxed text-ink"
             >
-              <div v-if="message.content" class="md-body" v-html="renderMarkdown(message.content)"></div>
+              <div v-if="message.content" class="md-body" v-html="bubbleHtml(message)"></div>
               <div v-else-if="message.streaming" class="flex items-center gap-2 text-[12px] text-muted">
                 <span class="flex gap-1">
                   <span class="thinking-dot"></span>

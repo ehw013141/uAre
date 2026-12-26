@@ -241,6 +241,7 @@ export interface SendAck {
   conversation_id: string;
   generation_id: number;
   conversation: Conversation | null;
+  user_message?: Message | null;
 }
 
 export type GracefulAction = "retry" | "check_key" | "open_provider_settings";

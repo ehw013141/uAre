@@ -88,9 +88,13 @@ function toBubble(message: Message): Bubble {
   };
 }
 
-export function useChatRuntime(options: { onToast: (text: string) => void }) {
+export function useChatRuntime(options: {
+  onToast: (text: string) => void;
+  activeAgentId?: () => string;
+}) {
   const conversations = ref<Conversation[]>([]);
   const activeId = ref("");
+  let lastAgentId = options.activeAgentId?.() ?? "";
   const messages = ref<Bubble[]>([]);
   const runtimes = reactive<Record<string, ConversationRuntime>>({});
   const failures = reactive<Record<string, GracefulError>>({});
@@ -132,10 +136,29 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
     conversations.value.some((conv) => conv.id !== activeId.value && conv.unread_count > 0),
   );
 
+  function sortConversations(list: Conversation[]): Conversation[] {
+    // 与后端 SQL 对齐：pinned DESC, updated_at DESC, created_at DESC
+    return [...list].sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      if (a.updated_at !== b.updated_at) return b.updated_at - a.updated_at;
+      return b.created_at - a.created_at;
+    });
+  }
+
   function patchConversation(id: string, patch: Partial<Conversation>) {
     const index = conversations.value.findIndex((item) => item.id === id);
     if (index < 0) return;
     conversations.value.splice(index, 1, { ...conversations.value[index], ...patch });
+    conversations.value = sortConversations(conversations.value);
+  }
+
+  function ensureConversation(conv: Conversation | null) {
+    if (!conv) return;
+    if (conversations.value.some((item) => item.id === conv.id)) {
+      patchConversation(conv.id, conv);
+    } else {
+      void refreshConversations();
+    }
   }
 
   async function refreshConversations() {
@@ -358,7 +381,9 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
         unread_count: payload.unread_count ?? 0,
       });
       if (typeof payload.total_unread === "number") totalUnread.value = payload.total_unread;
-      void refreshConversations();
+      if (!conversations.value.some((item) => item.id === convId)) {
+        void refreshConversations();
+      }
       return;
     }
 
@@ -501,7 +526,11 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
     if (!id) return;
     activeId.value = id;
     const conv = conversations.value.find((item) => item.id === id);
-    if (conv) void api.switchAgent(conv.agent_id).catch(() => {});
+    if (conv && conv.agent_id !== lastAgentId) {
+      // 切到同一伙伴名下的历史会话无需写盘（switch_agent 会改 config.toml）。
+      api.switchAgent(conv.agent_id).catch(() => {});
+      lastAgentId = conv.agent_id;
+    }
     await reloadMessages(id);
     try {
       const total = await api.setViewingConversation(id);
@@ -565,8 +594,7 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
         started_at_ms: Date.now(),
       };
     }
-    if (ack.conversation) patchConversation(convId, ack.conversation);
-    void refreshConversations();
+    ensureConversation(ack.conversation);
   }
 
   function reportInvokeError(convId: string, err: unknown) {
@@ -591,7 +619,12 @@ export function useChatRuntime(options: { onToast: (text: string) => void }) {
     try {
       const ack = await api.sendMessage(convId, body, attachmentIds);
       await acceptAck(convId, ack);
-      if (activeId.value === convId) await reloadMessages(convId);
+      if (activeId.value === convId && ack.user_message) {
+        const bubble = toBubble(ack.user_message);
+        if (!messages.value.some((item) => item.key === bubble.key)) {
+          messages.value.push(bubble);
+        }
+      }
       return true;
     } catch (err) {
       reportInvokeError(convId, err);

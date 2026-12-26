@@ -3,8 +3,10 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{load_config, save_config};
 use crate::{StorageError, Templates};
+
+#[cfg(test)]
+use crate::config::load_config;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentMeta {
@@ -148,9 +150,9 @@ pub fn read_active_agent(data_dir: &Path, agent_id: &str) -> Result<AgentMeta, S
 pub fn switch_agent(data_dir: &Path, agent_id: &str) -> Result<AgentMeta, StorageError> {
     instantiate_preset(data_dir, agent_id)?;
     crate::workspace::ensure_agent_ready(data_dir, agent_id)?;
-    let mut cfg = load_config(data_dir)?;
-    cfg.active.agent_id = agent_id.to_string();
-    save_config(data_dir, &cfg)?;
+    crate::config::update_config(data_dir, |cfg| {
+        cfg.active.agent_id = agent_id.to_string();
+    })?;
     read_agent(data_dir, agent_id)
 }
 

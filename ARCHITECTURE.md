@@ -63,12 +63,12 @@ crates/uare-storage      纯 Rust 能力层
   attachments.rs         附件暂存/落盘、图片缩放重编码、文本与 PDF 提取、受控缩略图读取
   memory.rs              伙伴 MEMORY.md 三分区解析、进程内文件锁、容量守卫、隐私过滤与双层撤销
 crates/uare-engine       纯 Rust 对话能力层（零 UI 依赖）
-  prompt.rs              系统提示词组装、权限模式段、已启用技能极简索引（不塞全文）、模型元信息与一次性新手引导退场
+  prompt.rs              系统提示词组装（冷→热排布稳定前缀：SOUL → 模型元信息 → 文件权限 → 已启用技能 → 当前日期 → 新手引导 → 长期记忆，利于 Prompt Cache 命中）、policy 由调用方读一次传入
   sanitizer.rs           双路隐藏思维链流式清洗状态机
-  shell.rs               run_shell 子进程执行：Windows PowerShell UTF-8 输出、超时与取消联动强杀进程树、输出截断
-  web.rs                 fetch_url：仅 http/https、DNS 解析后拦截内网与回环、手动最多 5 跳逐跳复检、2MB 流式上限与 HTML 正文提取
-  client.rs              OpenAI 兼容流式 SSE、tools/tool_calls 多步循环（步数上限取自 `[engine]`）、110K 启发式上下文滑窗与 400 超长砍半重试、3 轮确定性熔断、不支持时降级、多模态装配、思考深度降级与中文报错
-  tools.rs               受控工具（list_dir/read_file/search_text/write_file/delete_file/run_shell/fetch_url/read_skill）、路径内存写锁、SHA-256 防覆写、紧凑 Diff 与回收站删除抽象
+  shell.rs               run_shell 子进程执行：tokio::process 零轮询异步读取（512KB 上限、UTF-8）、超时与取消经 tokio::select! 联动 taskkill 强杀进程树
+  web.rs                 fetch_url（async）：仅 http/https、传输层自定义 DNS 解析器拦截内网/回环/混合地址（防 DNS Rebinding）、字面量 IP 逐跳复检、最多 5 跳、2MB 流式上限与 HTML 正文提取
+  client.rs              OpenAI 兼容流式 SSE（复用全局 reqwest::Client）、tools/tool_calls 多步循环（步数上限取自 `[engine]`）、只读工具波次并发（上限 4，写/删/命令为屏障，写回顺序确定）、110K 启发式滑窗与 400 超长砍半重试、旧工具结果折叠（保留最近 6 条原文）、3 轮确定性熔断、多模态装配与中文报错
+  tools.rs               受控工具（list_dir/read_file/search_text/write_file/delete_file/run_shell/fetch_url/read_skill）、自身 Send+Sync 的异步 ToolSession（policy RwLock / hashes Mutex，阻塞 I/O 走 spawn_blocking）、路径内存写锁、SHA-256 防覆写与回收站删除抽象
   memory_extractor.rs    零成本门控与后台记忆抽取器
 templates/default-kit    编译内嵌的官方底模（无隐私、无私人路径）
 ```
@@ -116,6 +116,7 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - **Phase 2A**：伙伴专属工作区与 `policy.toml` 双层权限闸门、5 项受控文件工具（写锁 + 乐观哈希防覆写 + 回收站删除）、OpenAI 兼容 `tools`/`tool_calls` 多步循环（8 步上限与 400 降级）、协程挂起审批（5 分钟超时/取消联动/后台提醒）、内联审批卡与折叠执行条。
 - **Phase 2B-1（TASK-UARE-007）**：`[engine]` 配置段与钳制（60 步 / 110000 Token / 3 轮熔断，界面零参数）；启发式 Token 估算滑窗与 400 超长砍半静默重试；连续失败、原地打转、同文件拉锯三条确定性熔断；`conversations` 幂等追加 `parent_conversation_id`、`forked_from_message_id` 并支持从任意历史气泡事务级分叉（克隆消息、工具调用与附件文件，溯源标题实时 JOIN，零 `memory_revisions` 副作用）。
 - **Phase 2B-2（TASK-UARE-008）**：`run_shell` 受控命令执行（仅全局可见、超时/取消强杀进程树、输出截断）、`fetch_url` 轻量网页正文抓取（SSRF 校验与逐跳重定向复检、2MB 上限）、`SKILL.md` 两段式渐进加载（系统提示仅列已启用技能索引 + `read_skill` 按需读全文）、「总是允许」持久化审批与恢复默认审批。
+- **Phase P1 性能优化（TASK-UARE-P1-PERF）**：Prompt Cache 冷热重排与内存滞回滑窗锚点（`window_anchors`，高水位 100% 触发、一次性回落至约 70% 低水位）、旧工具结果条件折叠（仅折叠第 6 条之前的 `role: "tool"`，保留 `tool_call_id` 配对）；LLM 共用 `OnceLock` 单例 `reqwest::Client`，`fetch_url` 以自定义 `Resolve` 在 DNS 解析层拦截非公网地址；`ToolSession` 异步化与只读波次并发；`send_message` 经 `SendAck.user_message` 增量返回落库用户消息，前端取消发送后整表重载与无谓 `switch_agent` 写盘。
 - **v0.2+**：记忆、技能、卡片等扩展，均须先过本宪法红线审查。
 
 ## 9. 变更纪律
@@ -125,6 +126,8 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - 每次改动以真实命令输出为准：`cargo fmt --check`、`cargo check`、`cargo test`、前端 `typecheck` / `build`、Tauri 本地验证。
 
 ## 10. 决策记录
+
+- Phase P1（TASK-UARE-P1-PERF）：系统提示词按「冷→热」重排，`policy` 由调用方读一次以 `&AgentPolicy` 传入；滑窗锚点存于 `AppState.window_anchors`（进程内，删除会话时清理），未触达 `max_context_tokens` 前前缀字节级稳定；`SendAck` 增量加 `user_message`（旧客户端忽略即可）；`uare-engine` 为既有 `tokio` 增加 `"process"` feature，`shell.rs` 改 `tokio::process`；`fetch_url` 不再自建 Tokio 运行时，SSRF 防护不降级（字面量 IP 校验 + DNS 解析器校验 + 逐跳复检）；存储层统一 `update_config` 读-改-写与 `write_atomic` 失败清理，未改表结构与迁移。
 
 - Phase 1B-2A（TASK-UARE-003）：按批准范围接入托盘常驻、任务栏闪烁与单一全局热键 `Alt+Space`（主窗显示/隐藏切换），不构成多窗口工作台；数据库 `conversations` 增加 `unread_count`（幂等迁移默认 0）；关闭按钮改为隐藏到托盘。
 - Phase 1B-2B（TASK-UARE-004）：新增 `message_attachments` 与 `memory_revisions` 表（增量建表兼容旧库）；附件文件落盘 `data/attachments/{conversation_id}/`，Base64 不落库；历史图片仅最近 3 条用户消息发送真实 `image_url`；不引入 PNG 卡片、二维码、本机文件工具、`SKILL.md` 加载器或 MCP。

@@ -470,6 +470,8 @@ pub struct AppState {
     pub presence: Arc<Mutex<UiPresenceState>>,
     pub approvals: Arc<ApprovalRegistry>,
     pub path_locks: Arc<PathLocks>,
+    /// 会话上下文滑动窗口锚点：conversation_id -> 首条保留消息 id。
+    pub window_anchors: Mutex<HashMap<String, i64>>,
 }
 
 #[derive(Debug, Clone, Serialize)]

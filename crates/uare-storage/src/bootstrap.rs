@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use crate::{StorageError, Templates};
 
 pub const SKILLS_DIR: &str = "skills";
-pub const WORKSPACE_DIR: &str = "workspace";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BootstrapReport {
@@ -17,12 +16,7 @@ pub struct BootstrapReport {
 
 pub fn bootstrap(data_dir: &Path) -> Result<BootstrapReport, StorageError> {
     fs::create_dir_all(data_dir)?;
-    for dir in [
-        SKILLS_DIR,
-        WORKSPACE_DIR,
-        "agents",
-        crate::workspace::WORKSPACES_DIR,
-    ] {
+    for dir in [SKILLS_DIR, "agents", crate::workspace::WORKSPACES_DIR] {
         fs::create_dir_all(data_dir.join(dir))?;
     }
 
@@ -99,7 +93,8 @@ mod tests {
             assert!(report.created.iter().any(|c| c == rel), "not created {rel}");
         }
         assert!(dir.join("skills").is_dir());
-        assert!(dir.join("workspace").is_dir());
+        assert!(!dir.join("workspace").exists());
+        assert!(dir.join("workspaces/default").is_dir());
         assert!(!dir.join("presets").exists());
         assert!(report.skipped.is_empty());
 
