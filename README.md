@@ -4,11 +4,14 @@
 
 # uAre
 
-**一个把骨架做轻的本地桌面 AI Agent 聊天客户端**
+**一个把骨架做轻的本地桌面 AI 伙伴**
 
 像聊天软件一样顺手，而不是另一个 IDE 或参数控制台。
 
-[中文](#中文) · [English](#english)
+[![release](https://img.shields.io/github/v/release/ehw013141/uAre?color=%231e9e55&label=release)](https://github.com/ehw013141/uAre/releases/latest)
+[![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](LICENSE-MIT)
+
+[中文](#中文) · [English](#english) · [下载安装包](https://github.com/ehw013141/uAre/releases/latest) · [架构宪法](ARCHITECTURE.md)
 
 </div>
 
@@ -18,88 +21,117 @@
 
 ## 中文
 
-### 为什么做 uAre？
+### 先说说它是干嘛的
 
-很多桌面 AI 工具越做越重：左边是复杂的文件树，中间是层层叠叠的面板，右边是一堆滑块和开关。写代码时 IDE 很好用，但日常想找个本地 AI 搭子聊两句、顺手帮忙整理文件、查网页、跑两条命令时，打开一个重型工作台未免太有负担。
+打开一个聊天窗口，对面是「小芽」——一个住在你本地的 AI 伙伴。图标上那个聊天气泡的尾巴，长出来就是一片小芽。
 
-`uAre` 的初衷很单纯——吸取轻量工具的交互克制与工程型 Agent 的底层纪律，**只把核心骨架焊牢，把界面做回一个干净的 IM 聊天窗口**：
+你可以跟它闲聊，也可以让它读你电脑里的文件、写草稿、查网页、跑两条命令；每次要动真格的东西（写文件、删文件、跑命令），它都会先递上一张卡片让你点头。就这样，没有文件树，没有面板墙，也没有一排你懒得看的滑块。
 
-- **表层极简**：零多余控制台，所有操作尽量收敛为聊天流里的折叠执行条与审批卡片，打开即聊。
-- **底层稳健**：多步工具循环、双门权限模型、上下文预算滑窗、3 轮确定性熔断全沉在 Rust 引擎里默默兜底。
-- **纯本地、纯文本资产**：数据 100% 留在本机，无账号绑定与云同步（仅将对话发送至你自行配置的模型接口）；人设（`SOUL.md`）、记忆（`MEMORY.md`）、技能（`SKILL.md`）与配置（`config.toml` / `policy.toml`）全是可读可改的纯文本文件。
-- **把能力留给共创**：不提前堆砌大而全的功能面板，把骨架立稳后，剩下的习惯、记忆与技能，留给你和你的 Agent 在日常使用中一步步长出来。
+![uAre 主界面](apps/desktop/screenshots/chat.png)
 
-### 核心特性
+### 为什么会有 uAre
 
-- **轻量原生桌面端**：基于 Rust + Tauri + Vue 3 + SQLite 构建，原生系统托盘、极简微圆角 IM 界面。
-- **单 Agent 起步与「引导学习型」初始底色**：出厂默认只初始化 1 个伙伴，提供「引导学习型」与「空白自定义」两套初始人设模板。引导型模板不教你软件按钮怎么点，而是在帮你干活的过程中，循序渐进带你养成指挥 AI Agent 的协作习惯，熟练后自动退场。
-- **透明可控的本地记忆**：基于纯文本 `MEMORY.md` 沉淀长期偏好与事实，记忆写入附带轻提示与一键撤销。
-- **双门权限模型与行内审批卡**：
-  - **专属空间（默认）**：伙伴只能在独立沙盒目录内自由读写文件，免打扰且物理安全，默认禁用终端命令。
-  - **全局可见（需二次确认开启）**：允许只读本地文件；涉及**写入文件、移入回收站、执行命令**时弹出聊天流内审批卡（含 Diff 或完整命令预览），支持「允许这一次 / 本轮允许改文件 / 总是允许 / 拒绝」，并可在设置中一键恢复默认审批。
-- **内置实用工具链**：
-  - 文件读写与检索（`list_dir` / `read_file` / `search_text` / `write_file` / `delete_file`，删除走系统回收站）
-  - 受控命令执行（`run_shell`，支持超时强杀子进程树与取消联动）
-  - 网页正文抓取（`fetch_url`，内置 DNS/重定向每跳 SSRF 防护与正文提取）
-  - 渐进式技能加载（`read_skill`，支持 `skills/<name>/SKILL.md` 或平铺 `skills/<name>.md`，仅向提示词注入轻量索引以保住 Prompt Cache）
-- **引擎韧性护栏**：默认 60 步工具上限、110K 启发式上下文滑窗（遇小窗口模型 400 超长自动砍半重试）、3 轮确定性熔断（防连续报错、原地打转、同文件反复改坏死磕）。极客用户可直接编辑 `config.toml` 调整，界面零参数噪音。
-- **任意气泡创建分支**：悬停任意历史消息即可一键「创建分支」，克隆分叉点前的完整上下文与独立附件拷贝，随时另开思路试错，父子会话互删互不干扰。
+桌面 AI 工具越做越重：左边一堆文件树，中间层层叠叠的面板，右边一串滑块和开关。写代码时 IDE 当然好用，可很多事根本没那么正式——**找个人把想法捋一捋、顺手整理一个文件夹、查篇资料、跑个小脚本**——为这些开一整台重型工作台，太累了。
 
-### 快速开始
+uAre 的想法很单纯：**把底下的骨架焊牢，把界面做回一个干净的聊天窗口。**
 
-> 当前主要面向 **Windows** 桌面环境构建与验证。
+- **表层极简**：所有操作收敛成聊天流里的折叠执行条和审批卡片，打开即聊。
+- **底层稳健**：多步工具循环、双门权限、上下文预算滑窗、3 轮确定性熔断，全沉在 Rust 引擎里默默兜底。
+- **纯本地、纯文本资产**：数据 100% 留在本机，无账号、无云同步（只有对话会发往你自己配的模型接口）。人设 `SOUL.md`、记忆 `MEMORY.md`、技能 `SKILL.md`、配置 `config.toml` / `policy.toml`，全是打开就能改的纯文本。
+- **把能力留给共创**：不提前堆大而全的面板，骨架立稳，习惯、记忆和技能留给你和它日常里慢慢长出来。
 
-#### 环境依赖
+### 几个日常会碰到的瞬间
 
-- [Rust](https://www.rust-lang.org/)（包含 `cargo`）
-- [Node.js](https://nodejs.org/) 与 `pnpm`
-- Windows WebView2 运行时（Windows 10/11 通常已内置）
+**它先在自己的房间里动手。**
+刚装上时，小芽的活动范围是「专属空间」——`%APPDATA%\uAre\workspaces\default\` 这一个文件夹，里面随便翻，出界一律拒掉，终端命令默认不开。要它看别处、跑命令，得你亲自去设置里切到「全局可见」。
 
-#### 拉取与运行
+**动真格之前，先递一张卡。**
+即使切到「全局可见」，**写文件、移进回收站、执行命令**也一律弹审批卡，带着 Diff 或完整命令给你看：允许这一次 / 本轮允许改文件 / 总是允许 / 拒绝。手滑点了「总是允许」也没事，设置里一键恢复默认审批。
+
+```text
+你   ：把 D:\notes 里这三篇纪要合成一份周报
+小芽 → [读取文件 ×3]                            ← 折叠执行条，点开看细节
+      ┌ 想写入 D:\notes\周报草稿.md ──────────┐
+      │ + 本周进展  + 风险  + 下周计划（Diff）  │
+      │ [允许这一次] [本轮允许改文件] [拒绝]    │
+      └──────────────────────────────────────┘
+```
+
+**记忆是一份你随时能打开改的文本。**
+长期记忆就是 `MEMORY.md`，按「关于你 / 偏好与习惯 / 近期事」三块记，纯文本，手改随你。聊天里它顺手记下的每一条，都能一键撤销。
+
+<img src="apps/desktop/screenshots/settings.png" width="460" alt="uAre 设置抽屉" />
+
+**聊歪了就开分支。**
+鼠标停在任意一条历史消息上，点「创建分支」，从那儿岔出一条带着完整上下文和独立附件拷贝的新会话；原会话留着，父子互删互不干扰。
+
+**有些顺手的小事。**
+托盘常驻，`Alt+Space` 呼出 / 收起主窗；新消息落地有托盘红点、任务栏闪烁和一声轻提示音；图片、文本、PDF 附件拖进去或直接粘贴就行；多会话可以后台并发（最多 4 个）各跑各的，侧栏挂未读角标。
+
+**该拦的它自己会拦。**
+默认 60 步工具上限、110K 启发式上下文滑窗（撞上小窗口模型报超长，会自动砍半重试）、3 轮确定性熔断——连续报错、原地打转、同文件反复改坏，都会停手。`run_shell` 超时或取消会连子进程树一起杀掉；`fetch_url` 发起和每一跳重定向都查一遍内网 / 回环地址。这三项参数就在 `config.toml` 的 `[engine]` 里，界面一个滑块都不暴露。
+
+**出厂只给你一个伙伴。**
+首次启动只初始化「小芽」这一个伙伴，另配「引导学习型 / 空白自定义」两套初始模板。引导型不教你按钮在哪，而是在帮你干活的过程中顺口带一两句协作习惯，等你熟练了自动退场。
+
+### 手里的工具就这几个，够用就好
+
+- **文件**：`list_dir` / `read_file` / `search_text` / `write_file` / `delete_file`（删除走系统回收站，改动带哈希防覆写）
+- **命令**：`run_shell`（仅全局可见时可用，默认 30 秒超时、上限 120 秒，超时或取消强杀进程树）
+- **网页**：`fetch_url`（仅 http/https，DNS 与每跳重定向双重 SSRF 拦截，正文提取，2MB 上限）
+- **技能**：`read_skill`（`skills/<name>/SKILL.md` 或平铺 `skills/<name>.md`；系统提示里只放一行索引、按需读全文，不浪费 Prompt Cache）
+- **模型**：内置 DeepSeek / 火山方舟 / 硅基流动 / OpenAI 预设，也可填任意 OpenAI 兼容地址
+
+### 它现在不做什么
+
+说清楚免得误会：目前只面向 Windows；不做 MCP、插件市场、多窗口工作台、PNG 卡片渲染；系统 Toast 还没接（配置项先留着）；`temperature` 这类采样参数不暴露。这些不是忘了，是写在[架构宪法](ARCHITECTURE.md)里的红线。
+
+### 安装
+
+**直接下安装包**：去 [Releases](https://github.com/ehw013141/uAre/releases/latest) 下载 `uAre_0.1.2_x64-setup.exe`（或 `.msi`）。
+
+**从源码跑**：
 
 ```bash
 git clone https://github.com/ehw013141/uAre.git
 cd uAre/apps/desktop
 pnpm install
 
-# 开发模式启动
-pnpm tauri dev
-
-# 打包本地独立可执行程序 / 安装包
-pnpm tauri build
+pnpm tauri dev     # 开发模式
+pnpm tauri build   # 打包独立程序 / 安装包
 ```
 
-#### 首次使用
+需要：[Rust](https://www.rust-lang.org/)（含 `cargo`）、[Node.js](https://nodejs.org/) + `pnpm`、WebView2 运行时（Windows 10/11 一般自带）。
 
-1. **配置模型**：启动后点击右上角 `⋯` 打开设置抽屉，填入兼容 OpenAI 接口的服务地址、模型名称与 API Key。
-2. **开始对话**：默认处于安全隔离的「专属空间」模式，直接发消息或拖入文件即可开始协作。
-3. **开启更多能力（按需）**：
-   - 需要处理电脑其他目录的文件或跑命令时，在设置抽屉的「文件权限」中切换为 **全局可见**。
-   - 需要挂载技能时，在设置抽屉点击 **打开技能目录**，放入含 `SKILL.md` 的文件夹（或单个 `.md` 技能文件），勾选启用即可。
+### 第一次打开
 
-### 本地数据目录
+1. **配模型**：右上角 `⋯` 打开设置，选预设（或自定义），填服务地址、模型名、访问密钥，点「测试并保存」——探针通了才写入。
+2. **直接聊**：默认待在安全的「专属空间」里，发消息或拖文件进去都行。
+3. **按需解锁**：要处理别处的文件或跑命令，在设置里把文件权限切到「全局可见」；想挂技能，点「打开技能目录」，把带 `SKILL.md` 的文件夹（或单个 `.md` 文件）放进去勾选启用。
 
-所有配置、对话记录与纯文本资产均保存在本地 **`%APPDATA%\uAre\`**（可在资源管理器地址栏直接输入回车直达）：
+### 你的数据在哪
+
+全在 `%APPDATA%\uAre\`（资源管理器地址栏输入回车直达）。想便携？把可执行文件放进一个文件夹，旁边放一个空的 `portable.flag`，数据就改落到同级 `./data\`。访问密钥只进 Windows 凭据管理器，任何配置文件、日志、界面回传里都没有明文。
 
 ```text
 %APPDATA%\uAre\
-├── config.toml            # 模型配置与 [engine] 引擎上限参数
+├── config.toml            # 模型配置与 [engine] 护栏
 ├── agents\
 │   └── default\
-│       ├── agent.toml     # 伙伴基础信息
-│       ├── SOUL.md        # 伙伴人设底色
-│       ├── onboarding.md  # 引导学习流程状态
-│       ├── MEMORY.md      # 长期记忆（纯文本可手改）
-│       └── policy.toml    # 权限范围、工具策略与已启用技能
+│       ├── agent.toml     # 伙伴资料卡
+│       ├── SOUL.md        # 人设底色
+│       ├── onboarding.md  # 引导流程状态
+│       ├── MEMORY.md      # 长期记忆（纯文本，手改随你）
+│       └── policy.toml    # 权限范围、工具策略、已启用技能
 ├── data\
-│   ├── chat.db            # 本地 SQLite 对话与工具审计记录
-│   └── attachments\       # 按会话隔离的附件目录
-├── skills\                # SKILL.md 技能文件夹或平铺 .md 文件
+│   ├── chat.db            # SQLite：会话、消息、工具审计
+│   └── attachments\       # 按会话隔离的附件
+├── skills\                # SKILL.md 技能文件夹 或 平铺 .md
 └── workspaces\
     └── default\           # 默认伙伴的专属安全空间
 ```
 
-高级用户可在 `config.toml` 中自定义引擎护栏参数：
+高级用户在 `config.toml` 里调引擎护栏：
 
 ```toml
 [engine]
@@ -108,11 +140,17 @@ max_context_tokens = 110000
 circuit_breaker_limit = 3
 ```
 
-### 技术架构
+### 代码怎么分
 
-- `crates/uare-storage`：本地路径解析、配置/策略/记忆/技能读写、SQLite 存储与分支事务
-- `crates/uare-engine`：OpenAI 兼容流式客户端、多步工具循环、上下文滑窗预算、3 轮熔断器、受控 Shell 与 SSRF 网页抓取
-- `apps/desktop`：Tauri Rust 桥接层（审批协程、流式事件、系统托盘）+ Vue 3 / TypeScript 轻量 IM 前端
+- `crates/uare-storage`：路径解析、配置 / 权限 / 记忆 / 技能读写、SQLite 存储与分支事务
+- `crates/uare-engine`：OpenAI 兼容流式客户端、多步工具循环、上下文预算、3 轮熔断、受控 Shell、SSRF 安全网页抓取
+- `apps/desktop`：Tauri 2 Rust 桥接层（审批协程、流式事件、系统托盘）+ Vue 3 / TypeScript 前端
+
+分层约束、阶段记录与不许碰的红线，都在 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
+### License
+
+[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)，任选其一。
 
 ---
 
@@ -120,88 +158,117 @@ circuit_breaker_limit = 3
 
 ## English
 
-### Why uAre?
+### What it is
 
-Most desktop AI apps grow heavier over time—crowded with IDE file trees, nested control panels, and endless parameter sliders. While great for heavy coding, opening a full workbench just to chat with a local AI companion, organize a few files, fetch a web page, or run quick tasks creates unnecessary friction.
+Open a chat window; on the other side is Sprout (`小芽`) — an AI companion that lives on your machine. The tail of the chat bubble in the app icon grows into a little sprout.
 
-`uAre` is built on a simple principle: **keep the bones light**. It combines the calm simplicity of a lightweight instant messenger with the engineering discipline of a capable local agent runtime:
+Chat with it, or let it read your files, draft documents, fetch web pages, and run a command or two. Whenever it's about to touch something real — writing a file, deleting one, running a shell command — it hands you a card first and waits for your nod. That's it: no file tree, no wall of panels, no sliders you'd rather not read.
 
-- **IM-First Minimalism**: No cluttered dashboards or geek sliders. Agent actions appear cleanly inline as collapsible activity bars and ephemeral approval cards.
-- **Solid Rust Core**: Multi-step tool execution, dual-gate permissions, sliding context budgets, and a 3-strike circuit breaker run quietly under the hood.
-- **100% Local & Plain-Text Assets**: Data stays on your machine with no account binding or cloud sync—conversations go only to the model endpoint you configure. Personas (`SOUL.md`), memory (`MEMORY.md`), skills (`SKILL.md`), and configs (`config.toml`, `policy.toml`) live locally as transparent plain-text files.
-- **Room to Grow Together**: Instead of hardcoding dozens of rigid features upfront, `uAre` nails the core skeleton so new workflows and skills can evolve naturally through conversation.
+![uAre main window](apps/desktop/screenshots/chat.png)
 
-### Key Features
+### Why uAre
 
-- **Native Lightweight Desktop App**: Built with Rust, Tauri, Vue 3, and SQLite, featuring system tray integration and a crisp IM layout.
-- **Single-Agent Bootstrap & Guided-Learning Starter**: Starts cleanly with a single default agent and two starter persona templates (**Guided Learning** and **Blank Custom**). Rather than lecturing about UI menus, the guided template helps you get real tasks done while gently building AI Agent collaboration habits—and steps back automatically once you're fluent.
-- **Transparent Local Memory**: Persists long-term preferences and facts in plain-text `MEMORY.md` with inline undo support.
-- **Dual-Gate Permissions & Inline Approval Cards**:
-  - **Workspace Mode (Default)**: Hassle-free file read/write inside an isolated sandbox folder; blocks out-of-bounds paths and disables shell execution.
-  - **Global Mode (Explicit Opt-in)**: Allows silent read access across local directories while gating **file writes, Recycle Bin deletions, and shell commands** behind inline approval cards (with diff/command previews, *Allow Once / Allow Session / Allow Always / Deny*, and one-click policy reset).
-- **Built-in Toolset**:
-  - Local file operations (`list_dir`, `read_file`, `search_text`, `write_file`, `delete_file` via OS Recycle Bin)
-  - Controlled shell execution (`run_shell` with UTF-8 output, timeout enforcement, cancellation, and process-tree termination)
-  - Web content fetching (`fetch_url` with DNS/redirect SSRF protection and lightweight text extraction)
-  - Progressive `SKILL.md` loading (`read_skill` supporting both `skills/<name>/SKILL.md` directories and flat `skills/<name>.md` files; injects only lightweight index entries into the system prompt to preserve Prompt Cache)
-- **Engine Guardrails**: Defaults to 60 max tool steps, a 110K heuristic context window (with automatic half-window retry on HTTP 400 context-overflow errors), and a deterministic 3-strike circuit breaker (catching consecutive failures, identical loops, and repeated failing edits to the same file). Power users can tune limits directly in `config.toml`.
-- **Conversation Branching**: Hover any message bubble and click **Create Branch** (`创建分支`) to fork into an independent conversation carrying all prior context and physically isolated attachment copies.
+Desktop AI apps keep getting heavier: file trees on the left, stacked panels in the middle, sliders on the right. An IDE is great for writing code, but most everyday asks are far less formal — *talk a thought through, tidy up a folder, look something up, run a small script* — and opening a full workbench for those feels like overkill.
 
-### Quick Start
+uAre's idea is simple: **weld the skeleton solid, and make the interface a clean chat window again.**
 
-> Currently built and tested primarily on **Windows**.
+- **Minimal on the surface**: actions collapse into inline activity bars and approval cards; open it and just talk.
+- **Solid underneath**: multi-step tool loop, dual-gate permissions, sliding context budget, and a 3-strike circuit breaker all sit quietly in the Rust engine.
+- **Local and plain-text**: 100% of your data stays on your machine, no account, no cloud sync (only conversations go to the model endpoint you configure). Persona `SOUL.md`, memory `MEMORY.md`, skills `SKILL.md`, configs `config.toml` / `policy.toml` — all plain text you can open and edit.
+- **Room to grow**: no bloated dashboards shipped upfront. The skeleton holds; habits, memories, and skills grow with you over time.
 
-#### Prerequisites
+### A few moments from everyday use
 
-- [Rust](https://www.rust-lang.org/) (`cargo`)
-- [Node.js](https://nodejs.org/) & `pnpm`
-- Windows WebView2 Runtime (pre-installed on modern Windows 10/11)
+**It works inside its own room first.**
+Out of the box, Sprout lives in a *Workspace* — the single folder `%APPDATA%\uAre\workspaces\default\`. Anything outside is refused, shell commands are off. Want it to see other folders or run commands? Switch to **Global** in Settings yourself.
 
-#### Clone & Run
+**A card before anything real happens.**
+Even in Global mode, **file writes, Recycle Bin deletions, and shell commands** always pop an approval card with a diff or the full command: Allow Once / Allow Session / Allow Always / Deny. Clicked "Always" by accident? One click in Settings restores the defaults.
+
+```text
+You    : merge these three notes in D:\notes into a weekly draft
+Sprout → [read_file ×3]                          ← collapsible activity bar
+        ┌ Write D:\notes\weekly-draft.md ───────┐
+        │ + Progress  + Risks  + Next week (diff) │
+        │ [Allow Once] [Allow Session] [Deny]     │
+        └────────────────────────────────────────┘
+```
+
+**Memory is a text file you can edit.**
+Long-term memory *is* `MEMORY.md`, split into "About You / Preferences & Habits / Recent Events", plain text, hand-editable. Anything it notes during a chat can be undone in one click.
+
+<img src="apps/desktop/screenshots/settings.png" width="460" alt="uAre settings drawer" />
+
+**Branch when a thread goes sideways.**
+Hover any historical message and click **Create Branch** — you get a fork carrying the full prior context and physically copied attachments. The original stays; parent and child delete independently.
+
+**Small conveniences.**
+Lives in the system tray; `Alt+Space` toggles the window; tray dot, taskbar flash and a soft chime when a reply lands; drop or paste images, text, and PDFs; up to 4 conversations run concurrently in the background with unread badges in the sidebar.
+
+**It stops itself when it should.**
+60 tool steps by default, a 110K heuristic context window (auto-halves and retries when a small-window model reports overflow), and a deterministic 3-strike circuit breaker for repeated failures, spinning in place, or thrashing the same file. `run_shell` kills the whole process tree on timeout or cancel; `fetch_url` re-checks every redirect hop against private and loopback addresses. The three limits live in `[engine]` of `config.toml` — no sliders in the UI.
+
+**One companion out of the box.**
+First launch seeds a single persona (`小芽`) with two starter templates — **Guided Learning** and **Blank Custom**. The guided one doesn't lecture about buttons; it drops one collaboration habit at a time while getting real work done, and steps back once you're fluent.
+
+### The toolset is small on purpose
+
+- **Files**: `list_dir` / `read_file` / `search_text` / `write_file` / `delete_file` (via OS Recycle Bin, with hash protection against clobbering)
+- **Shell**: `run_shell` (Global mode only, 30s default timeout, 120s max, kills the process tree)
+- **Web**: `fetch_url` (http/https only, DNS + per-hop redirect SSRF checks, text extraction, 2MB cap)
+- **Skills**: `read_skill` (`skills/<name>/SKILL.md` folders or flat `skills/<name>.md`; only an index line goes into the system prompt, full text loaded on demand to preserve Prompt Cache)
+- **Models**: DeepSeek / Volcengine Ark / SiliconFlow / OpenAI presets, or any OpenAI-compatible endpoint
+
+### What it doesn't do (yet)
+
+To be upfront: Windows only for now; no MCP, no plugin marketplace, no multi-window workbench, no PNG card rendering; system Toast notifications aren't wired up yet (the config key is there); no `temperature`-style sampling knobs. None of that is forgotten — it's written into the non-goals of [ARCHITECTURE.md](ARCHITECTURE.md).
+
+### Install
+
+**Grab an installer**: head to [Releases](https://github.com/ehw013141/uAre/releases/latest) and download `uAre_0.1.2_x64-setup.exe` (or the `.msi`).
+
+**From source**:
 
 ```bash
 git clone https://github.com/ehw013141/uAre.git
 cd uAre/apps/desktop
 pnpm install
 
-# Run in development mode
-pnpm tauri dev
-
-# Build standalone executable / installer
-pnpm tauri build
+pnpm tauri dev     # development mode
+pnpm tauri build   # standalone executable / installer
 ```
 
-#### First Launch
+Requires: [Rust](https://www.rust-lang.org/) (`cargo`), [Node.js](https://nodejs.org/) + `pnpm`, WebView2 runtime (bundled with modern Windows 10/11).
 
-1. **Configure Model**: Click `⋯` in the top-right corner to open Settings, then enter your OpenAI-compatible base URL, model name, and API key.
-2. **Start Chatting**: Your agent starts safely inside its dedicated Workspace—send messages or attach files right away.
-3. **Unlock More When Needed**:
-   - Switch File Scope to **Global** (`全局可见`) in Settings if you want the agent to access folders outside its sandbox or run shell commands.
-   - Click **Open Skills Folder** (`打开技能目录`) in Settings, drop in a skill folder containing `SKILL.md` (or a standalone `.md` skill file), and toggle it on.
+### First launch
 
-### Local Data Directory
+1. **Configure a model**: click `⋯` in the top-right, pick a preset (or Custom), enter base URL, model name, and API key, then hit **Test & Save** — nothing is written unless the probe succeeds.
+2. **Start chatting**: you're in the safe Workspace by default; type a message or drop in a file.
+3. **Unlock more as needed**: switch file scope to **Global** in Settings to touch files elsewhere or run commands; click **Open Skills Folder**, drop in a folder with `SKILL.md` (or a single `.md` skill file), and toggle it on.
 
-All configuration, SQLite history, and plain-text assets are stored locally under **`%APPDATA%\uAre\`**:
+### Where your data lives
+
+Everything sits in `%APPDATA%\uAre\` (paste it into Explorer's address bar). Portable mode? Put an empty `portable.flag` next to the executable and data moves to `./data\` beside it. The API key only ever goes into Windows Credential Manager — never config files, logs, or IPC.
 
 ```text
 %APPDATA%\uAre\
-├── config.toml            # Model settings & [engine] guardrails
+├── config.toml            # model settings & [engine] guardrails
 ├── agents\
 │   └── default\
-│       ├── agent.toml     # Agent metadata
-│       ├── SOUL.md        # Agent persona
-│       ├── onboarding.md  # Guided-learning onboarding state
-│       ├── MEMORY.md      # Long-term memory (plain text)
-│       └── policy.toml    # Scope, tool approvals & enabled skills
+│       ├── agent.toml     # agent profile
+│       ├── SOUL.md        # persona
+│       ├── onboarding.md  # guided-learning state
+│       ├── MEMORY.md      # long-term memory (plain text)
+│       └── policy.toml    # scope, tool policy, enabled skills
 ├── data\
-│   ├── chat.db            # Local SQLite database & audit logs
-│   └── attachments\       # Per-conversation isolated attachments
+│   ├── chat.db            # SQLite: conversations, messages, tool audit
+│   └── attachments\       # per-conversation attachments
 ├── skills\                # SKILL.md folders or flat .md skill files
 └── workspaces\
-    └── default\           # Isolated sandbox workspace
+    └── default\           # the default companion's sandbox
 ```
 
-Engine guardrails can be customized in `config.toml`:
+Power users can tune the engine guardrails in `config.toml`:
 
 ```toml
 [engine]
@@ -210,8 +277,14 @@ max_context_tokens = 110000
 circuit_breaker_limit = 3
 ```
 
-### Architecture Overview
+### How the code is laid out
 
-- `crates/uare-storage`: Local path resolution, TOML/Markdown asset management, SQLite persistence, and transactional conversation forking.
-- `crates/uare-engine`: OpenAI-compatible streaming client, multi-step tool loop, sliding context budget, 3-strike circuit breaker, controlled shell runner, and SSRF-safe web fetcher.
-- `apps/desktop`: Tauri Rust backend (approval registry, streaming IPC, tray notifications) + Vue 3 / TypeScript IM frontend.
+- `crates/uare-storage`: path resolution, config / policy / memory / skills I/O, SQLite persistence and transactional branching
+- `crates/uare-engine`: OpenAI-compatible streaming client, multi-step tool loop, context budget, 3-strike breaker, controlled shell, SSRF-safe web fetcher
+- `apps/desktop`: Tauri 2 Rust bridge (approval coroutines, stream events, tray) + Vue 3 / TypeScript frontend
+
+Layering rules, phase history, and the non-goal red lines live in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+### License
+
+[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE), at your option.
