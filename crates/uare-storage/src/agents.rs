@@ -25,11 +25,7 @@ fn parse_meta(rel: &str) -> Result<AgentMeta, StorageError> {
 }
 
 fn source_prefix(agent_id: &str) -> Option<String> {
-    if agent_id.is_empty()
-        || agent_id.contains('/')
-        || agent_id.contains('\\')
-        || agent_id.contains("..")
-    {
+    if !crate::is_safe_id(agent_id) {
         return None;
     }
     if agent_id == "default" {

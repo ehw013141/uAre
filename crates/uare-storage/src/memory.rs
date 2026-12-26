@@ -35,19 +35,8 @@ fn agent_lock(agent_id: &str) -> MutexGuard<'static, ()> {
     slot.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub fn is_valid_agent_id(agent_id: &str) -> bool {
-    !agent_id.is_empty()
-        && agent_id.len() <= 64
-        && !agent_id.contains('/')
-        && !agent_id.contains('\\')
-        && !agent_id.contains("..")
-        && agent_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
 pub fn memory_path(data_dir: &Path, agent_id: &str) -> Result<PathBuf, StorageError> {
-    if !is_valid_agent_id(agent_id) {
+    if !crate::is_safe_id(agent_id) {
         return Err(StorageError::InvalidConfig(
             "伙伴编号不合法，已经拦下来了。".to_string(),
         ));

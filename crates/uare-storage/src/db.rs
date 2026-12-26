@@ -12,6 +12,8 @@ pub const CHAT_DB_DIR: &str = "data";
 pub const CHAT_DB_FILE: &str = "chat.db";
 pub const TITLE_MAX_CHARS: usize = 14;
 pub const PREVIEW_MAX_CHARS: usize = 40;
+/// `file_audit_logs` 滚动保留上限。
+pub const FILE_AUDIT_LOG_LIMIT: i64 = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Conversation {
@@ -234,14 +236,24 @@ pub fn sanitize_preview_text(text: &str) -> String {
     truncate_chars(&joined, PREVIEW_MAX_CHARS)
 }
 
+fn preview_needs_sanitize(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(c, '\n' | '\r' | '#' | '`' | '*'))
+}
+
 fn map_conversation(row: &Row<'_>) -> rusqlite::Result<Conversation> {
     let preview: String = row.get(4)?;
+    let last_message_preview = if preview_needs_sanitize(&preview) {
+        sanitize_preview_text(&preview)
+    } else {
+        truncate_chars(&preview, PREVIEW_MAX_CHARS)
+    };
     Ok(Conversation {
         id: row.get(0)?,
         agent_id: row.get(1)?,
         agent_name: row.get(2)?,
         title: row.get(3)?,
-        last_message_preview: sanitize_preview_text(&preview),
+        last_message_preview,
         pinned: row.get::<_, i64>(5)? != 0,
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
@@ -261,13 +273,6 @@ fn map_message(row: &Row<'_>) -> rusqlite::Result<Message> {
         created_at: row.get(4)?,
         attachments: Vec::new(),
     })
-}
-
-fn safe_component(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 const ATTACHMENT_COLUMNS: &str =
@@ -667,6 +672,13 @@ impl ChatDb {
     pub fn delete_conversation(&self, id: &str) -> Result<bool, StorageError> {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
+        let touched_rel_paths: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT rel_path FROM message_attachments WHERE conversation_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![id], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
         tx.execute(
             "DELETE FROM message_attachments WHERE conversation_id = ?1",
             params![id],
@@ -685,15 +697,48 @@ impl ChatDb {
         )?;
         let removed = tx.execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
         tx.commit()?;
-        if removed > 0 && safe_component(id) {
-            if let Some(data_dir) = self.path.parent() {
-                let dir = data_dir.join("attachments").join(id);
-                if dir.is_dir() {
-                    let _ = std::fs::remove_dir_all(dir);
+        if removed > 0 {
+            if crate::is_safe_id(id) && id != crate::attachments::BLOBS_DIR {
+                if let Some(data_dir) = self.path.parent() {
+                    let dir = data_dir.join("attachments").join(id);
+                    if dir.is_dir() {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
                 }
             }
+            self.cleanup_zero_ref_blobs(&conn, &touched_rel_paths)?;
         }
         Ok(removed > 0)
+    }
+
+    /// 删会话提交后：仅当 blob 已无任何 `message_attachments` 引用时才删物理文件。
+    fn cleanup_zero_ref_blobs(
+        &self,
+        conn: &Connection,
+        rel_paths: &[String],
+    ) -> Result<(), StorageError> {
+        let Some(data_dir) = self
+            .path
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+        else {
+            return Ok(());
+        };
+        for rel_path in rel_paths {
+            if !crate::attachments::is_blob_rel_path(rel_path) {
+                continue;
+            }
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM message_attachments WHERE rel_path = ?1",
+                params![rel_path],
+                |row| row.get(0),
+            )?;
+            if count == 0 {
+                crate::attachments::remove_rel_file(&data_dir, rel_path);
+            }
+        }
+        Ok(())
     }
 
     pub fn fork_conversation(
@@ -811,12 +856,17 @@ impl ChatDb {
                     ));
                 };
                 let new_attachment_id = uuid::Uuid::new_v4().to_string();
-                let new_rel_path = crate::attachments::copy_attachment_file(
-                    &data_dir,
-                    &item.rel_path,
-                    &new_id,
-                    &new_attachment_id,
-                )?;
+                let new_rel_path = if crate::attachments::is_blob_rel_path(&item.rel_path) {
+                    // 新版内容寻址 blob：父子共享同一物理文件，零拷贝。
+                    item.rel_path.clone()
+                } else {
+                    crate::attachments::copy_attachment_file(
+                        &data_dir,
+                        &item.rel_path,
+                        &new_id,
+                        &new_attachment_id,
+                    )?
+                };
                 tx.execute(
                     "INSERT INTO message_attachments (id, message_id, conversation_id, kind, original_name, mime_type, rel_path, byte_size, extracted_text, width, height, created_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
@@ -1330,6 +1380,13 @@ impl ChatDb {
                 log.diff_summary,
                 log.created_at
             ],
+        )?;
+        // 滚动上限：只保留最近 FILE_AUDIT_LOG_LIMIT 条，防止表无限膨胀。
+        conn.execute(
+            "DELETE FROM file_audit_logs WHERE rowid NOT IN (
+                 SELECT rowid FROM file_audit_logs ORDER BY rowid DESC LIMIT ?1
+             )",
+            params![FILE_AUDIT_LOG_LIMIT],
         )?;
         Ok(log)
     }
@@ -2071,6 +2128,122 @@ mod tests {
         assert!(db.fork_conversation(&second.id, message.id).is_err());
         assert!(db.fork_conversation("missing", message.id).is_err());
         assert_eq!(db.list_conversations().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_audit_logs_rolls_to_latest_500() {
+        let dir = temp_dir("audit-roll");
+        let db = ChatDb::open(&dir).unwrap();
+        for idx in 0..520 {
+            db.record_file_audit(
+                "default",
+                "小芽",
+                "conv-1",
+                &format!("C:/notes/{idx}.txt"),
+                "write_file",
+                "追加 1 行",
+            )
+            .unwrap();
+        }
+        let conn = db.conn().unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM file_audit_logs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, FILE_AUDIT_LOG_LIMIT);
+        let oldest_path: String = conn
+            .query_row(
+                "SELECT file_path FROM file_audit_logs ORDER BY rowid ASC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(oldest_path, "C:/notes/20.txt");
+        drop(conn);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blob_attachment_survives_fork_and_dies_with_last_reference() {
+        let dir = temp_dir("blob-fork");
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let db = ChatDb::open(&dir).unwrap();
+        let conv = db.create_conversation("default", "小芽", "看图").unwrap();
+        let (msg, _) = db.add_user_message(&conv.id, "看这张图", "小芽").unwrap();
+        let blob_dir = dir.join("data/attachments/blobs");
+        std::fs::create_dir_all(&blob_dir).unwrap();
+        let blob_rel = "data/attachments/blobs/deadbeef.png".to_string();
+        let blob_path = dir.join(&blob_rel);
+        std::fs::write(&blob_path, b"png body").unwrap();
+        let item = Attachment {
+            id: "blob-att-1".to_string(),
+            message_id: msg.id,
+            conversation_id: conv.id.clone(),
+            kind: "image".to_string(),
+            original_name: "pic.png".to_string(),
+            mime_type: "image/png".to_string(),
+            rel_path: blob_rel.clone(),
+            byte_size: 8,
+            extracted_text: None,
+            width: Some(1),
+            height: Some(1),
+            created_at: now_ms(),
+        };
+        db.insert_attachment(&item).unwrap();
+
+        let branch = db.fork_conversation(&conv.id, msg.id).unwrap();
+        let branch_attachments = db.attachments_for_conversation(&branch.id).unwrap();
+        assert_eq!(branch_attachments.len(), 1);
+        assert_eq!(branch_attachments[0].rel_path, blob_rel);
+        assert_ne!(branch_attachments[0].id, item.id);
+        let blob_count = std::fs::read_dir(&blob_dir).unwrap().count();
+        assert_eq!(blob_count, 1);
+
+        assert!(db.delete_conversation(&conv.id).unwrap());
+        assert!(blob_path.is_file(), "仍有分支引用时 blob 不能被删");
+
+        assert!(db.delete_conversation(&branch.id).unwrap());
+        assert!(!blob_path.exists(), "最后一个引用删除后 blob 应自动清理");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conversation_preview_only_resanitized_when_markers_remain() {
+        let dir = temp_dir("preview-fast-path");
+        let db = ChatDb::open(&dir).unwrap();
+        let conv = db.create_conversation("default", "小芽", "你好").unwrap();
+        {
+            let conn = db.conn().unwrap();
+            conn.execute(
+                "UPDATE conversations SET last_message_preview = ?1 WHERE id = ?2",
+                params!["已经洗干净的预览", conv.id],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            db.get_conversation(&conv.id)
+                .unwrap()
+                .unwrap()
+                .last_message_preview,
+            "已经洗干净的预览"
+        );
+        {
+            let conn = db.conn().unwrap();
+            conn.execute(
+                "UPDATE conversations SET last_message_preview = ?1 WHERE id = ?2",
+                params!["## 标题 `代码`", conv.id],
+            )
+            .unwrap();
+        }
+        let cleaned = db
+            .get_conversation(&conv.id)
+            .unwrap()
+            .unwrap()
+            .last_message_preview;
+        assert_eq!(cleaned, "标题 代码");
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

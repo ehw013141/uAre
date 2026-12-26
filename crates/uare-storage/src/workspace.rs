@@ -9,16 +9,9 @@ use crate::{StorageError, Templates};
 pub const WORKSPACES_DIR: &str = "workspaces";
 pub const BUILTIN_AGENTS: [&str; 1] = ["default"];
 
+/// 兼容旧调用点：统一走 `crate::is_safe_id`。
 pub fn safe_agent_id(agent_id: &str) -> bool {
-    if agent_id.is_empty() || agent_id.len() > 64 {
-        return false;
-    }
-    if agent_id.starts_with('.') || agent_id.contains("..") {
-        return false;
-    }
-    agent_id
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    crate::is_safe_id(agent_id)
 }
 
 pub fn workspaces_root(data_dir: &Path) -> PathBuf {

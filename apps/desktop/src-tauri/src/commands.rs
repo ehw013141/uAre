@@ -19,18 +19,16 @@ use uare_engine::{
     estimate_history_entry_tokens, estimate_text_tokens, resolve_window_anchor, WindowEntry,
 };
 use uare_engine::{
-    stream_chat, ApprovalDecision, ChatMessage, ChatRequest, EngineEvent, ErrorAction,
-    ErrorGraceful, MessageAttachment, ToolBridge, ToolCallRequest, ToolExecution,
-    ToolExecutionResult, ToolExecutor,
+    stream_chat, test_and_save_provider as engine_test_and_save, ApprovalDecision, ChatMessage,
+    ChatRequest, EngineEvent, ErrorAction, ErrorGraceful, MessageAttachment, ToolBridge,
+    ToolCallRequest, ToolExecution, ToolExecutionResult, ToolExecutor,
 };
 use uare_storage::agents::{
     instantiate_preset, list_agents, read_active_agent, read_agent,
     switch_agent as storage_switch_agent,
 };
-use uare_storage::attachments::{self, StagedAttachment};
-use uare_storage::db::{
-    ChatDb, Conversation, FileAuditLog, MemoryRevision, Message, MessageToolCall,
-};
+use uare_storage::attachments::{self, StagedAttachment, StagedBlob};
+use uare_storage::db::{ChatDb, Conversation, MemoryRevision, Message, MessageToolCall};
 use uare_storage::memory::{self, MemoryDoc, MEMORY_SOFT_LIMIT};
 use uare_storage::policy::{
     load_policy, reset_agent_policy_defaults as storage_reset_policy_defaults, set_enabled_skills,
@@ -40,9 +38,8 @@ use uare_storage::skills::{self, SkillMeta};
 use uare_storage::soul_templates::{self, SoulTemplate};
 use uare_storage::workspace::{display_path, ensure_workspace};
 use uare_storage::{
-    bootstrap_app, load_config, test_and_save_provider as storage_test_and_save,
-    update_auto_remember as storage_update_auto_remember, update_config,
-    update_last_upload_dir as storage_update_last_upload_dir,
+    bootstrap_app, load_config, update_auto_remember as storage_update_auto_remember,
+    update_config, update_last_upload_dir as storage_update_last_upload_dir,
     update_preferences as storage_update_preferences, vault, AgentMeta, AppPaths, Config,
     NotificationsConfig, ProviderConfig, ProviderInput, ReasoningEffort, StorageError,
 };
@@ -182,23 +179,41 @@ fn emit_unread_cleared(app: &AppHandle, conversation_id: &str, total_unread: i64
 }
 
 #[tauri::command]
-pub async fn stage_attachment_file(path: String) -> Result<StagedAttachment, String> {
-    let paths = AppPaths::resolve();
-    tokio::task::spawn_blocking(move || {
-        attachments::stage_file(&paths.data_dir, Path::new(&path)).map_err(msg)
-    })
-    .await
-    .map_err(|_| "附件处理意外中断，请重试。".to_string())?
+pub async fn stage_attachment_file(
+    state: State<'_, crate::AppState>,
+    path: String,
+) -> Result<StagedAttachment, String> {
+    let blob =
+        tokio::task::spawn_blocking(move || attachments::stage_file(Path::new(&path)).map_err(msg))
+            .await
+            .map_err(|_| "附件处理意外中断，请重试。".to_string())??;
+    let meta = blob.meta.clone();
+    state.push_staged(blob);
+    Ok(meta)
 }
 
 #[tauri::command]
-pub async fn stage_pasted_image(data_url: String) -> Result<StagedAttachment, String> {
-    let paths = AppPaths::resolve();
-    tokio::task::spawn_blocking(move || {
-        attachments::stage_data_url(&paths.data_dir, &data_url).map_err(msg)
-    })
-    .await
-    .map_err(|_| "图片处理意外中断，请重试。".to_string())?
+pub async fn stage_pasted_image(
+    state: State<'_, crate::AppState>,
+    data_url: String,
+) -> Result<StagedAttachment, String> {
+    let blob =
+        tokio::task::spawn_blocking(move || attachments::stage_data_url(&data_url).map_err(msg))
+            .await
+            .map_err(|_| "图片处理意外中断，请重试。".to_string())??;
+    let meta = blob.meta.clone();
+    state.push_staged(blob);
+    Ok(meta)
+}
+
+/// 前端移除暂存项时调用；内存队列里找不到也算成功（幂等）。
+#[tauri::command]
+pub fn remove_staged_attachment(
+    state: State<'_, crate::AppState>,
+    attachment_id: String,
+) -> Result<(), String> {
+    state.drop_staged(&[attachment_id]);
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -226,6 +241,7 @@ fn dialog_filter(filter: &str) -> (&'static str, Vec<&'static str>) {
 #[tauri::command]
 pub async fn pick_and_stage_attachments(
     app: AppHandle,
+    state: State<'_, crate::AppState>,
     filter: String,
 ) -> Result<PickAttachmentsResult, String> {
     let paths = AppPaths::resolve();
@@ -282,8 +298,12 @@ pub async fn pick_and_stage_attachments(
             ));
             break;
         }
-        match attachments::stage_file(&data_dir, path) {
-            Ok(item) => staged.push(item),
+        match attachments::stage_file(path) {
+            Ok(blob) => {
+                let meta = blob.meta.clone();
+                state.push_staged(blob);
+                staged.push(meta);
+            }
             Err(err) => {
                 let name = path
                     .file_name()
@@ -415,7 +435,7 @@ pub fn get_bootstrap_state() -> Result<BootstrapState, String> {
 #[tauri::command]
 pub async fn test_and_save_provider(input: ProviderInput) -> Result<ProviderConfig, String> {
     let paths = AppPaths::resolve();
-    storage_test_and_save(&paths.data_dir, input)
+    engine_test_and_save(&paths.data_dir, input)
         .await
         .map_err(msg)
 }
@@ -805,19 +825,6 @@ fn running_summary(tool_name: &str, target_path: &str) -> String {
     }
 }
 
-fn recent_edit_warning(log: &FileAuditLog, now: i64) -> String {
-    let elapsed = (now - log.created_at).max(0);
-    if elapsed < 60_000 {
-        format!("提醒：刚刚由「{}」修改过", log.agent_name)
-    } else {
-        format!(
-            "提醒：{} 分钟前由「{}」修改过",
-            elapsed / 60_000,
-            log.agent_name
-        )
-    }
-}
-
 fn denied_text(tool_name: &str) -> String {
     if tool_name == "delete_file" {
         "用户没有同意这次删除，文件保持原样。请不要再执行删除，可以问问用户接下来怎么办。"
@@ -912,19 +919,8 @@ impl ToolRuntimeContext {
             let allowed_for_session =
                 call.name == "write_file" && self.session_write_allowed.load(Ordering::SeqCst);
             if !allowed_for_session {
-                let warning = if call.name == "write_file" {
-                    plan.canonical_key
-                        .as_ref()
-                        .and_then(|key| {
-                            self.db
-                                .find_recent_other_agent_edit(key, &self.agent_id, 86_400)
-                                .ok()
-                                .flatten()
-                        })
-                        .map(|log| recent_edit_warning(&log, now_ms()))
-                } else {
-                    None
-                };
+                // 审批前不再做跨伙伴 24 小时查询；字段保留兼容前端。
+                let warning: Option<String> = None;
                 let (view, receiver) = self.approvals.register(
                     &self.conversation_id,
                     self.generation_id,
@@ -1061,21 +1057,21 @@ fn prepare_generation(
     state: &crate::AppState,
     conversation_id: &str,
     new_user_text: Option<&str>,
-    attachment_ids: &[String],
+    attachment_blobs: &[StagedBlob],
 ) -> Result<PreparedGeneration, ErrorGraceful> {
     let trimmed_text = new_user_text.map(|text| text.trim()).unwrap_or("");
-    if new_user_text.is_some() && trimmed_text.is_empty() && attachment_ids.is_empty() {
+    if new_user_text.is_some() && trimmed_text.is_empty() && attachment_blobs.is_empty() {
         return Err(ErrorGraceful {
             message: "说点什么再发送吧。".to_string(),
             action: ErrorAction::Retry,
             code: None,
         });
     }
+    if attachment_blobs.len() > attachments::MAX_ATTACHMENTS {
+        return Err(graceful(attachments::max_attachments_error()));
+    }
     let paths = AppPaths::resolve();
     let data_dir = &paths.data_dir;
-    if !attachment_ids.is_empty() {
-        attachments::validate_staged(data_dir, attachment_ids).map_err(graceful)?;
-    }
     let conversation = state
         .db
         .get_conversation(conversation_id)
@@ -1118,13 +1114,13 @@ fn prepare_generation(
                 return Err(graceful(err));
             }
         };
-        if !attachment_ids.is_empty() {
+        if !attachment_blobs.is_empty() {
             if let Err(err) = attachments::bind_attachments(
                 data_dir,
                 &state.db,
                 conversation_id,
                 message.id,
-                attachment_ids,
+                attachment_blobs,
             ) {
                 state.registry.finish(conversation_id, generation_id);
                 return Err(graceful(err));
@@ -1706,7 +1702,13 @@ pub async fn send_message(
     attachment_ids: Option<Vec<String>>,
 ) -> Result<SendAck, ErrorGraceful> {
     let ids = attachment_ids.unwrap_or_default();
-    let prepared = prepare_generation(&app, &state, &conversation_id, Some(&text), &ids)?;
+    let blobs = state.staged_blobs(&ids).map_err(|message| ErrorGraceful {
+        message,
+        action: ErrorAction::Retry,
+        code: None,
+    })?;
+    let prepared = prepare_generation(&app, &state, &conversation_id, Some(&text), &blobs)?;
+    state.drop_staged(&ids);
     let generation_id = prepared.generation_id;
     let user_message = prepared.user_message.clone();
     let conversation = state.db.get_conversation(&conversation_id).ok().flatten();

@@ -15,6 +15,48 @@ use runtime::{
     AppState, ApprovalRegistry, GenerationRegistry, UiPresenceState, DEFAULT_MAX_CONCURRENT,
 };
 
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            if idx + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[idx + 1..idx + 3]).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// `uare-asset` 只读协议：仅允许读取数据库中登记为图片的附件。
+fn asset_bytes(app: &tauri::AppHandle, path: &str) -> Result<(String, Vec<u8>), u16> {
+    let raw = path.trim_start_matches('/');
+    let attachment_id = percent_decode(raw).ok_or(400u16)?;
+    if !uare_storage::is_safe_id(&attachment_id) {
+        return Err(400);
+    }
+    let state = app.try_state::<AppState>().ok_or(500u16)?;
+    let item = state
+        .db
+        .get_attachment(&attachment_id)
+        .map_err(|_| 500u16)?
+        .ok_or(404u16)?;
+    if item.kind != "image" || !item.mime_type.starts_with("image/") {
+        return Err(404);
+    }
+    let paths = AppPaths::resolve();
+    let bytes = uare_storage::attachments::read_attachment_bytes(&paths.data_dir, &item)
+        .map_err(|_| 404u16)?;
+    Ok((item.mime_type, bytes))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -47,6 +89,7 @@ pub fn run() {
                 approvals: Arc::new(ApprovalRegistry::new()),
                 path_locks: Arc::new(PathLocks::new()),
                 window_anchors: Mutex::new(std::collections::HashMap::new()),
+                staged_attachments: Mutex::new(std::collections::VecDeque::new()),
             });
             tray::setup_tray(app.handle())?;
             tray::refresh_tray(app.handle(), total_unread);
@@ -82,6 +125,34 @@ pub fn run() {
             }
             _ => {}
         })
+        .register_uri_scheme_protocol("uare-asset", |ctx, request| {
+            let (status, mime, body) = match asset_bytes(ctx.app_handle(), request.uri().path()) {
+                Ok((mime, bytes)) => (200u16, mime, bytes),
+                Err(code) => {
+                    let message = match code {
+                        400 => "请求不合法",
+                        404 => "附件不存在",
+                        _ => "附件读取失败",
+                    };
+                    (
+                        code,
+                        "text/plain; charset=utf-8".to_string(),
+                        message.as_bytes().to_vec(),
+                    )
+                }
+            };
+            let cache_control = if status == 200 {
+                "private, max-age=31536000, immutable"
+            } else {
+                "no-store"
+            };
+            tauri::http::Response::builder()
+                .status(status)
+                .header(tauri::http::header::CONTENT_TYPE, mime)
+                .header(tauri::http::header::CACHE_CONTROL, cache_control)
+                .body(body)
+                .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap_state,
             commands::test_and_save_provider,
@@ -110,6 +181,7 @@ pub fn run() {
             commands::stage_attachment_file,
             commands::stage_pasted_image,
             commands::pick_and_stage_attachments,
+            commands::remove_staged_attachment,
             commands::read_attachment_preview,
             commands::get_memory,
             commands::save_memory,

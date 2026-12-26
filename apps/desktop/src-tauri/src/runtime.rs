@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uare_engine::tools::PathLocks;
 use uare_engine::{ApprovalDecision, ErrorGraceful};
+use uare_storage::attachments::{StagedBlob, MAX_ATTACHMENTS, MAX_STAGED_BLOBS};
 use uare_storage::db::ChatDb;
 
 pub const DEFAULT_MAX_CONCURRENT: usize = 4;
@@ -472,6 +473,55 @@ pub struct AppState {
     pub path_locks: Arc<PathLocks>,
     /// 会话上下文滑动窗口锚点：conversation_id -> 首条保留消息 id。
     pub window_anchors: Mutex<HashMap<String, i64>>,
+    /// 进程内附件暂存队列（FIFO，上限 MAX_STAGED_BLOBS）。
+    pub staged_attachments: Mutex<VecDeque<StagedBlob>>,
+}
+
+impl AppState {
+    fn staged_lock(&self) -> std::sync::MutexGuard<'_, VecDeque<StagedBlob>> {
+        self.staged_attachments
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// 入队暂存附件，超出上限时淘汰最旧一条。
+    pub fn push_staged(&self, blob: StagedBlob) {
+        let mut queue = self.staged_lock();
+        while queue.len() >= MAX_STAGED_BLOBS {
+            queue.pop_front();
+        }
+        queue.push_back(blob);
+    }
+
+    /// 按 id 顺序取出暂存数据副本（不移除；真正发送成功后再 drop_staged）。
+    pub fn staged_blobs(&self, ids: &[String]) -> Result<Vec<StagedBlob>, String> {
+        if ids.len() > MAX_ATTACHMENTS {
+            return Err(format!(
+                "每条消息最多带 {MAX_ATTACHMENTS} 个附件，分几条发吧。"
+            ));
+        }
+        let queue = self.staged_lock();
+        let mut out: Vec<StagedBlob> = Vec::new();
+        for id in ids {
+            if out.iter().any(|blob| &blob.meta.id == id) {
+                return Err("同一个附件重复带了，检查一下再发。".to_string());
+            }
+            let Some(blob) = queue.iter().find(|blob| &blob.meta.id == id) else {
+                return Err("这个附件已失效，重新拖进来试试。".to_string());
+            };
+            out.push(blob.clone());
+        }
+        Ok(out)
+    }
+
+    /// 发送成功或前端移除后，把已消费的暂存项从队列里摘掉。
+    pub fn drop_staged(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut queue = self.staged_lock();
+        queue.retain(|blob| !ids.iter().any(|id| id == &blob.meta.id));
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

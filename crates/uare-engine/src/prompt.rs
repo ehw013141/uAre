@@ -10,10 +10,7 @@ pub fn completes_onboarding(agent_id: &str, completed: bool, prior_user_count: i
 }
 
 fn safe_agent_id(agent_id: &str) -> bool {
-    !agent_id.is_empty()
-        && !agent_id.contains('/')
-        && !agent_id.contains('\\')
-        && !agent_id.contains("..")
+    uare_storage::is_safe_id(agent_id)
 }
 
 fn read_optional(path: &Path) -> String {

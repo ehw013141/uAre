@@ -1,5 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
 
+/**
+ * 附件图片直连地址（Tauri 自定义只读协议 `uare-asset`）。
+ * Windows WebView2 走 `http://uare-asset.localhost/<id>`，其他平台走 `uare-asset://localhost/<id>`。
+ */
+export function attachmentAssetUrl(attachmentId: string): string {
+  const encoded = encodeURIComponent(attachmentId);
+  const isWindows = typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+  return isWindows
+    ? `http://uare-asset.localhost/${encoded}`
+    : `uare-asset://localhost/${encoded}`;
+}
+
 export type ReasoningEffort = "none" | "low" | "medium" | "high";
 
 export interface ProviderConfig {
@@ -308,6 +320,8 @@ export const api = {
     invoke<PickAttachmentsResult>("pick_and_stage_attachments", { filter }),
   readAttachmentPreview: (attachmentId: string) =>
     invoke<string>("read_attachment_preview", { attachmentId }),
+  removeStagedAttachment: (attachmentId: string) =>
+    invoke<void>("remove_staged_attachment", { attachmentId }),
   memory: (agentId: string) => invoke<MemoryState>("get_memory", { agentId }),
   saveMemory: (agentId: string, doc: { about: string[]; preference: string[]; recent: string[] }) =>
     invoke<MemoryState>("save_memory", {

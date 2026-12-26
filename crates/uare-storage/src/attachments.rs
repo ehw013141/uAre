@@ -20,7 +20,11 @@ pub const MAX_IMAGE_SOURCE_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_TEXT_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_EXTRACTED_CHARS: usize = 12_000;
 pub const ATTACHMENTS_DIR: &str = "attachments";
+pub const BLOBS_DIR: &str = "blobs";
+/// 旧版本磁盘暂存目录：仅保留启动时静默清理。
 pub const STAGING_DIR: &str = "_staging";
+/// 进程内暂存队列上限，超出时淘汰最旧一条。
+pub const MAX_STAGED_BLOBS: usize = 16;
 pub const SCANNED_PDF_MESSAGE: &str =
     "这份 PDF 像是纯图片扫描件，暂时读不出文字，建议把关键页截图粘贴给我看";
 
@@ -44,17 +48,13 @@ pub struct StagedAttachment {
     pub preview_data_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StagedMeta {
-    id: String,
-    kind: String,
-    original_name: String,
-    mime_type: String,
-    ext: String,
-    byte_size: i64,
-    extracted_text: Option<String>,
-    width: Option<i64>,
-    height: Option<i64>,
+/// 进程内暂存的附件：元信息 + 原始字节 + 内容哈希，发送前不落盘。
+#[derive(Debug, Clone)]
+pub struct StagedBlob {
+    pub meta: StagedAttachment,
+    pub bytes: Vec<u8>,
+    pub ext: String,
+    pub sha256: String,
 }
 
 struct Processed {
@@ -80,14 +80,6 @@ fn attachments_root(data_dir: &Path) -> PathBuf {
 
 fn staging_root(data_dir: &Path) -> PathBuf {
     attachments_root(data_dir).join(STAGING_DIR)
-}
-
-pub fn is_safe_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 pub fn is_safe_rel_path(rel_path: &str) -> bool {
@@ -133,7 +125,7 @@ pub fn copy_attachment_file(
     conversation_id: &str,
     attachment_id: &str,
 ) -> Result<String, StorageError> {
-    if !is_safe_id(conversation_id) || !is_safe_id(attachment_id) {
+    if !crate::is_safe_id(conversation_id) || !crate::is_safe_id(attachment_id) {
         return Err(StorageError::InvalidConfig(
             "这个附件路径不合法，已经拦下来了。".to_string(),
         ));
@@ -155,7 +147,7 @@ pub fn copy_attachment_file(
 }
 
 pub fn remove_conversation_attachments(data_dir: &Path, conversation_id: &str) {
-    if !is_safe_id(conversation_id) {
+    if !crate::is_safe_id(conversation_id) {
         return;
     }
     let dir = attachments_root(data_dir).join(conversation_id);
@@ -332,11 +324,25 @@ fn classify_and_process(original_name: &str, bytes: &[u8]) -> Result<Processed, 
     }
 }
 
-pub fn stage_bytes(
-    data_dir: &Path,
-    original_name: &str,
-    bytes: &[u8],
-) -> Result<StagedAttachment, StorageError> {
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+/// 新附件的去重落盘相对路径：`data/attachments/blobs/{sha256}.{ext}`。
+pub fn blob_rel_path(sha256: &str, ext: &str) -> String {
+    format!("data/{ATTACHMENTS_DIR}/{BLOBS_DIR}/{sha256}.{ext}")
+}
+
+/// 判断是否为新版内容寻址 blob 路径（区别于旧版 `{conversation_id}/` 路径）。
+pub fn is_blob_rel_path(rel_path: &str) -> bool {
+    rel_path.starts_with(&format!("data/{ATTACHMENTS_DIR}/{BLOBS_DIR}/"))
+}
+
+/// 纯内存暂存：不写磁盘，返回带原始字节与内容哈希的 `StagedBlob`。
+pub fn stage_bytes(original_name: &str, bytes: &[u8]) -> Result<StagedBlob, StorageError> {
     let name = sanitize_name(original_name);
     let ext = extension_of(&name);
     if !matches!(ext.as_str(), "pdf") && TEXT_EXTENSIONS.contains(&ext.as_str()) {
@@ -348,45 +354,33 @@ pub fn stage_bytes(
     }
     let processed = classify_and_process(&name, bytes)?;
     let id = Uuid::new_v4().to_string();
-    let root = staging_root(data_dir);
-    fs::create_dir_all(&root)?;
-    let file_path = root.join(format!("{id}.{}", processed.ext));
-    fs::write(&file_path, &processed.bytes)?;
-    let meta = StagedMeta {
-        id: id.clone(),
-        kind: processed.kind.clone(),
-        original_name: name,
-        mime_type: processed.mime_type.clone(),
-        ext: processed.ext.clone(),
-        byte_size: processed.bytes.len() as i64,
-        extracted_text: processed.extracted_text.clone(),
-        width: processed.width,
-        height: processed.height,
-    };
-    let meta_path = root.join(format!("{id}.json"));
-    let meta_json = serde_json::to_vec(&meta)
-        .map_err(|e| StorageError::InvalidConfig(format!("附件暂存失败：{e}")))?;
-    fs::write(&meta_path, meta_json)?;
+    let sha256 = sha256_hex(&processed.bytes);
     let preview_data_url = if processed.kind == "image" {
         let b64 = base64::engine::general_purpose::STANDARD.encode(&processed.bytes);
         Some(format!("data:{};base64,{b64}", processed.mime_type))
     } else {
         None
     };
-    Ok(StagedAttachment {
+    let meta = StagedAttachment {
         id,
         kind: processed.kind,
-        original_name: meta.original_name,
+        original_name: name,
         mime_type: processed.mime_type,
-        byte_size: meta.byte_size,
+        byte_size: processed.bytes.len() as i64,
         extracted_text: processed.extracted_text,
         width: processed.width,
         height: processed.height,
         preview_data_url,
+    };
+    Ok(StagedBlob {
+        meta,
+        bytes: processed.bytes,
+        ext: processed.ext,
+        sha256,
     })
 }
 
-pub fn stage_file(data_dir: &Path, source: &Path) -> Result<StagedAttachment, StorageError> {
+pub fn stage_file(source: &Path) -> Result<StagedBlob, StorageError> {
     let name = source
         .file_name()
         .and_then(|s| s.to_str())
@@ -411,44 +405,48 @@ pub fn stage_file(data_dir: &Path, source: &Path) -> Result<StagedAttachment, St
         }
     }
     let bytes = fs::read(source)?;
-    stage_bytes(data_dir, name, &bytes)
+    stage_bytes(name, &bytes)
 }
 
-fn read_meta(data_dir: &Path, id: &str) -> Result<StagedMeta, StorageError> {
-    if !is_safe_id(id) {
-        return Err(StorageError::InvalidConfig(
-            "这个附件编号不合法，已经拦下来了。".to_string(),
-        ));
+/// 写 blob：已存在直接复用（零重复写入）；首次写入走临时文件 + rename。
+/// 返回 (路径, 本次是否新建)。
+fn write_blob(
+    data_dir: &Path,
+    sha256: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<(PathBuf, bool), StorageError> {
+    let dir = attachments_root(data_dir).join(BLOBS_DIR);
+    fs::create_dir_all(&dir)?;
+    let target = dir.join(format!("{sha256}.{ext}"));
+    if target.is_file() {
+        return Ok((target, false));
     }
-    let meta_path = staging_root(data_dir).join(format!("{id}.json"));
-    let raw = fs::read(&meta_path)
-        .map_err(|_| StorageError::InvalidConfig("这个附件已失效，重新拖进来试试。".to_string()))?;
-    serde_json::from_slice(&raw)
-        .map_err(|e| StorageError::InvalidConfig(format!("附件信息读不出来：{e}")))
+    let tmp = dir.join(format!(".{sha256}.{ext}.{}.tmp", Uuid::new_v4().simple()));
+    if let Err(err) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if fs::rename(&tmp, &target).is_err() {
+        let _ = fs::remove_file(&tmp);
+        if !target.is_file() {
+            fs::write(&target, bytes)?;
+        }
+    }
+    Ok((target, true))
 }
 
-pub fn validate_staged(data_dir: &Path, ids: &[String]) -> Result<(), StorageError> {
-    if ids.len() > MAX_ATTACHMENTS {
-        return Err(StorageError::InvalidConfig(format!(
-            "每条消息最多带 {MAX_ATTACHMENTS} 个附件，分几条发吧。"
-        )));
+/// 按引用计数清理后由调用方决定删除的物理文件（内部校验受控路径）。
+pub fn remove_rel_file(data_dir: &Path, rel_path: &str) {
+    if let Ok(path) = resolve_controlled_path(data_dir, rel_path) {
+        let _ = fs::remove_file(path);
     }
-    let mut seen = std::collections::HashSet::new();
-    for id in ids {
-        if !seen.insert(id.clone()) {
-            return Err(StorageError::InvalidConfig(
-                "同一个附件重复带了，检查一下再发。".to_string(),
-            ));
-        }
-        let meta = read_meta(data_dir, id)?;
-        let file_path = staging_root(data_dir).join(format!("{id}.{}", meta.ext));
-        if !file_path.is_file() {
-            return Err(StorageError::InvalidConfig(
-                "这个附件已失效，重新拖进来试试。".to_string(),
-            ));
-        }
-    }
-    Ok(())
+}
+
+pub fn max_attachments_error() -> StorageError {
+    StorageError::InvalidConfig(format!(
+        "每条消息最多带 {MAX_ATTACHMENTS} 个附件，分几条发吧。"
+    ))
 }
 
 pub fn bind_attachments(
@@ -456,49 +454,57 @@ pub fn bind_attachments(
     db: &ChatDb,
     conversation_id: &str,
     message_id: i64,
-    ids: &[String],
+    blobs: &[StagedBlob],
 ) -> Result<Vec<Attachment>, StorageError> {
-    validate_staged(data_dir, ids)?;
-    if !is_safe_id(conversation_id) {
+    if blobs.len() > MAX_ATTACHMENTS {
+        return Err(max_attachments_error());
+    }
+    if !crate::is_safe_id(conversation_id) {
         return Err(StorageError::InvalidConfig(
             "这个对话编号不合法，已经拦下来了。".to_string(),
         ));
     }
-    if ids.is_empty() {
+    if blobs.is_empty() {
         return Ok(Vec::new());
     }
-    let target_dir = attachments_root(data_dir).join(conversation_id);
-    fs::create_dir_all(&target_dir)?;
+    let mut seen = std::collections::HashSet::new();
+    for blob in blobs {
+        if !crate::is_safe_id(&blob.meta.id) {
+            return Err(StorageError::InvalidConfig(
+                "这个附件编号不合法，已经拦下来了。".to_string(),
+            ));
+        }
+        if !seen.insert(blob.meta.id.as_str()) {
+            return Err(StorageError::InvalidConfig(
+                "同一个附件重复带了，检查一下再发。".to_string(),
+            ));
+        }
+    }
     let mut out = Vec::new();
     let created_at = now_ms();
-    for id in ids {
-        let meta = read_meta(data_dir, id)?;
-        let src = staging_root(data_dir).join(format!("{id}.{}", meta.ext));
-        let dst = target_dir.join(format!("{id}.{}", meta.ext));
-        if fs::rename(&src, &dst).is_err() {
-            fs::copy(&src, &dst)?;
-            let _ = fs::remove_file(&src);
-        }
-        let rel_path = format!("data/{ATTACHMENTS_DIR}/{conversation_id}/{id}.{}", meta.ext);
+    for blob in blobs {
+        let (path, created_now) = write_blob(data_dir, &blob.sha256, &blob.ext, &blob.bytes)?;
+        let rel_path = blob_rel_path(&blob.sha256, &blob.ext);
         let item = Attachment {
-            id: id.clone(),
+            id: blob.meta.id.clone(),
             message_id,
             conversation_id: conversation_id.to_string(),
-            kind: meta.kind,
-            original_name: meta.original_name,
-            mime_type: meta.mime_type,
+            kind: blob.meta.kind.clone(),
+            original_name: blob.meta.original_name.clone(),
+            mime_type: blob.meta.mime_type.clone(),
             rel_path,
-            byte_size: meta.byte_size,
-            extracted_text: meta.extracted_text,
-            width: meta.width,
-            height: meta.height,
+            byte_size: blob.meta.byte_size,
+            extracted_text: blob.meta.extracted_text.clone(),
+            width: blob.meta.width,
+            height: blob.meta.height,
             created_at,
         };
         if let Err(err) = db.insert_attachment(&item) {
-            let _ = fs::remove_file(&dst);
+            if created_now {
+                let _ = fs::remove_file(&path);
+            }
             return Err(err);
         }
-        let _ = fs::remove_file(staging_root(data_dir).join(format!("{id}.json")));
         out.push(item);
     }
     Ok(out)
@@ -512,7 +518,7 @@ pub fn read_attachment_bytes(
     Ok(fs::read(path)?)
 }
 
-pub fn stage_data_url(data_dir: &Path, data_url: &str) -> Result<StagedAttachment, StorageError> {
+pub fn stage_data_url(data_url: &str) -> Result<StagedBlob, StorageError> {
     let trimmed = data_url.trim();
     let rest = trimmed.strip_prefix("data:").ok_or_else(|| {
         StorageError::InvalidConfig("这张图片的格式没认出来，重新粘贴试试。".to_string())
@@ -537,7 +543,7 @@ pub fn stage_data_url(data_dir: &Path, data_url: &str) -> Result<StagedAttachmen
             StorageError::InvalidConfig("这张图片没读出来，重新复制后再粘贴试试。".to_string())
         })?;
     let name = format!("粘贴的图片.{ext}");
-    stage_bytes(data_dir, &name, &bytes)
+    stage_bytes(&name, &bytes)
 }
 
 pub fn read_attachment_base64(
@@ -621,56 +627,48 @@ mod tests {
 
     #[test]
     fn large_image_is_scaled_to_edge_limit() {
-        let dir = TempDir::new("resize");
         let bytes = png_bytes(2400, 1200);
-        let staged = stage_bytes(&dir.0, "big.png", &bytes).unwrap();
-        assert_eq!(staged.kind, "image");
-        assert!(staged.width.unwrap() <= MAX_IMAGE_EDGE as i64);
-        assert!(staged.height.unwrap() <= MAX_IMAGE_EDGE as i64);
-        assert_eq!(staged.width.unwrap(), 1568);
-        assert_eq!(staged.height.unwrap(), 784);
-        let file = staging_root(&dir.0).join(format!("{}.jpg", staged.id));
-        let saved = image::open(file).unwrap();
+        let staged = stage_bytes("big.png", &bytes).unwrap();
+        assert_eq!(staged.meta.kind, "image");
+        assert!(staged.meta.width.unwrap() <= MAX_IMAGE_EDGE as i64);
+        assert!(staged.meta.height.unwrap() <= MAX_IMAGE_EDGE as i64);
+        assert_eq!(staged.meta.width.unwrap(), 1568);
+        assert_eq!(staged.meta.height.unwrap(), 784);
+        assert_eq!(staged.ext, "jpg");
+        let saved = image::load_from_memory(&staged.bytes).unwrap();
         assert!(saved.width().max(saved.height()) <= MAX_IMAGE_EDGE);
-        assert!(
-            (fs::metadata(
-                attachments_root(&dir.0)
-                    .join(STAGING_DIR)
-                    .join(format!("{}.jpg", staged.id))
-            )
-            .map(|m| m.len() as usize)
-            .unwrap_or(0))
-                > 0
-        );
+        assert!(staged.bytes.len() as i64 == staged.meta.byte_size);
         assert!(staged
+            .meta
             .preview_data_url
+            .as_ref()
             .unwrap()
             .starts_with("data:image/jpeg;base64,"));
     }
 
     #[test]
     fn transparent_png_keeps_png_format() {
-        let dir = TempDir::new("alpha");
         let img = image::RgbaImage::from_pixel(10, 10, image::Rgba([10, 20, 30, 128]));
         let mut buf = Vec::new();
         DynamicImage::ImageRgba8(img)
             .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
             .unwrap();
-        let staged = stage_bytes(&dir.0, "alpha.png", &buf).unwrap();
-        assert_eq!(staged.mime_type, "image/png");
+        let staged = stage_bytes("alpha.png", &buf).unwrap();
+        assert_eq!(staged.meta.mime_type, "image/png");
         assert!(staged
+            .meta
             .preview_data_url
+            .as_ref()
             .unwrap()
             .starts_with("data:image/png;base64,"));
     }
 
     #[test]
     fn long_text_is_truncated_with_notice() {
-        let dir = TempDir::new("text");
         let content = "甲".repeat(13_000);
-        let staged = stage_bytes(&dir.0, "notes.md", content.as_bytes()).unwrap();
-        assert_eq!(staged.kind, "text_file");
-        let extracted = staged.extracted_text.unwrap();
+        let staged = stage_bytes("notes.md", content.as_bytes()).unwrap();
+        assert_eq!(staged.meta.kind, "text_file");
+        let extracted = staged.meta.extracted_text.unwrap();
         assert!(extracted.contains("已截取前 12,000 字"));
         assert_eq!(
             extracted.chars().filter(|c| *c == '甲').count(),
@@ -680,9 +678,8 @@ mod tests {
 
     #[test]
     fn scanned_pdf_without_text_layer_is_rejected() {
-        let dir = TempDir::new("pdf");
         let bytes = minimal_pdf();
-        let err = stage_bytes(&dir.0, "scan.pdf", &bytes).unwrap_err();
+        let err = stage_bytes("scan.pdf", &bytes).unwrap_err();
         assert_eq!(err.to_string(), SCANNED_PDF_MESSAGE);
         assert_eq!(
             SCANNED_PDF_MESSAGE,
@@ -697,45 +694,104 @@ mod tests {
         assert!(resolve_controlled_path(&dir.0, "attachments/../../evil.png").is_err());
         assert!(resolve_controlled_path(&dir.0, "/etc/passwd").is_err());
         assert!(resolve_controlled_path(&dir.0, "data/attachments/ok/file.png").is_ok());
-        let bad = ["../x".to_string()];
-        assert!(validate_staged(&dir.0, &bad).is_err());
+        assert!(!crate::is_safe_id("../x"));
+        assert!(!crate::is_safe_id("conv/sub"));
     }
 
     #[test]
-    fn deleting_conversation_removes_attachment_files() {
+    fn same_image_submitted_twice_shares_one_blob_file() {
+        let dir = TempDir::new("dedupe");
+        let data_dir = dir.0.join("data-root");
+        fs::create_dir_all(data_dir.join("data")).unwrap();
+        let db = ChatDb::open(&data_dir).unwrap();
+        let conv = db.create_conversation("default", "小芽", "").unwrap();
+        let pic = png_bytes(40, 40);
+        let staged_a = stage_bytes("pic.png", &pic).unwrap();
+        let staged_b = stage_bytes("copy.png", &pic).unwrap();
+        assert_eq!(staged_a.sha256, staged_b.sha256);
+        let (msg_a, _) = db.add_user_message(&conv.id, "第一次", "小芽").unwrap();
+        let bound_a = bind_attachments(
+            &data_dir,
+            &db,
+            &conv.id,
+            msg_a.id,
+            std::slice::from_ref(&staged_a),
+        )
+        .unwrap();
+        let (msg_b, _) = db.add_user_message(&conv.id, "第二次", "小芽").unwrap();
+        let bound_b = bind_attachments(&data_dir, &db, &conv.id, msg_b.id, &[staged_b]).unwrap();
+        assert_eq!(bound_a[0].rel_path, bound_b[0].rel_path);
+        assert!(is_blob_rel_path(&bound_a[0].rel_path));
+        assert!(data_dir.join(&bound_a[0].rel_path).is_file());
+        let blob_dir = attachments_root(&data_dir).join(BLOBS_DIR);
+        let file_count = fs::read_dir(&blob_dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().is_file())
+            .count();
+        assert_eq!(file_count, 1);
+    }
+
+    #[test]
+    fn deleting_conversation_removes_zero_ref_blobs() {
         let dir = TempDir::new("delete");
         let data_dir = dir.0.join("data-root");
         fs::create_dir_all(data_dir.join("data")).unwrap();
         let db = ChatDb::open(&data_dir).unwrap();
         let conv = db.create_conversation("default", "小芽", "").unwrap();
         let (msg, _) = db.add_user_message(&conv.id, "看这张图", "小芽").unwrap();
-        let staged = stage_bytes(&data_dir, "pic.png", &png_bytes(40, 40)).unwrap();
-        let bound =
-            bind_attachments(&data_dir, &db, &conv.id, msg.id, &[staged.id.clone()]).unwrap();
+        let staged = stage_bytes("pic.png", &png_bytes(40, 40)).unwrap();
+        let staged_id = staged.meta.id.clone();
+        let bound = bind_attachments(&data_dir, &db, &conv.id, msg.id, &[staged]).unwrap();
         assert_eq!(bound.len(), 1);
         let file = data_dir.join(&bound[0].rel_path);
         assert!(file.is_file());
         assert_eq!(db.messages(&conv.id).unwrap()[0].attachments.len(), 1);
         db.delete_conversation(&conv.id).unwrap();
-        assert!(!data_dir
-            .join("data")
-            .join("attachments")
-            .join(&conv.id)
-            .exists());
         assert!(!file.exists());
-        assert!(db.get_attachment(&staged.id).unwrap().is_none());
+        assert!(db.get_attachment(&staged_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn deleting_conversation_keeps_legacy_attachment_cleanup() {
+        let dir = TempDir::new("legacy-delete");
+        let data_dir = dir.0.join("data-root");
+        fs::create_dir_all(data_dir.join("data")).unwrap();
+        let db = ChatDb::open(&data_dir).unwrap();
+        let conv = db.create_conversation("default", "小芽", "").unwrap();
+        let (msg, _) = db.add_user_message(&conv.id, "老附件", "小芽").unwrap();
+        let legacy_dir = attachments_root(&data_dir).join(&conv.id);
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(legacy_dir.join("old.png"), png_bytes(10, 10)).unwrap();
+        let item = Attachment {
+            id: "old-att-1".to_string(),
+            message_id: msg.id,
+            conversation_id: conv.id.clone(),
+            kind: "image".to_string(),
+            original_name: "old.png".to_string(),
+            mime_type: "image/png".to_string(),
+            rel_path: format!("data/attachments/{}/old.png", conv.id),
+            byte_size: 10,
+            extracted_text: None,
+            width: None,
+            height: None,
+            created_at: now_ms(),
+        };
+        db.insert_attachment(&item).unwrap();
+        let bytes = read_attachment_bytes(&data_dir, &item).unwrap();
+        assert!(!bytes.is_empty());
+        db.delete_conversation(&conv.id).unwrap();
+        assert!(!legacy_dir.exists());
     }
 
     #[test]
     fn staging_cleanup_removes_leftovers() {
         let dir = TempDir::new("cleanup");
-        let staged = stage_bytes(&dir.0, "pic.png", &png_bytes(20, 20)).unwrap();
-        assert!(staging_root(&dir.0)
-            .join(format!("{}.json", staged.id))
-            .exists());
+        let root = staging_root(&dir.0);
+        fs::create_dir_all(&root).unwrap();
+        let leftover = root.join("legacy-id.json");
+        fs::write(&leftover, b"{}").unwrap();
         cleanup_staging(&dir.0);
-        assert!(!staging_root(&dir.0)
-            .join(format!("{}.json", staged.id))
-            .exists());
+        assert!(!leftover.exists());
     }
 }

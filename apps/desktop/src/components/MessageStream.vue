@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { nextTick, onUnmounted, reactive, ref, watch } from "vue";
-import { api, type AgentMeta, type AttachmentRecord, type ApprovalDecision, type GenerationPhase, type MemoryRevision, type PendingApproval } from "../api";
+import { attachmentAssetUrl, type AgentMeta, type AttachmentRecord, type ApprovalDecision, type GenerationPhase, type MemoryRevision, type PendingApproval } from "../api";
 import { avatarColor, phaseText, type Bubble } from "../composables/useChatRuntime";
 import { renderMarkdown } from "../markdown";
 import ToolActivityBar from "./ToolActivityBar.vue";
@@ -24,7 +24,6 @@ const emit = defineEmits<{
 
 const scrollRef = ref<HTMLElement | null>(null);
 const stickToBottom = ref(true);
-const previews = reactive<Record<string, string>>({});
 const lightbox = ref<string | null>(null);
 // 静态气泡的 Markdown 结果缓存：key -> { raw, html }
 const markdownCache = new Map<string, { raw: string; html: string }>();
@@ -91,23 +90,6 @@ function cancelStreamRender() {
   streamRaf = null;
 }
 
-function loadPreviews() {
-  for (const message of props.messages) {
-    for (const item of message.attachments ?? []) {
-      if (item.kind !== "image" || previews[item.id]) continue;
-      previews[item.id] = "";
-      api
-        .readAttachmentPreview(item.id)
-        .then((url) => {
-          previews[item.id] = url;
-        })
-        .catch(() => {
-          previews[item.id] = "";
-        });
-    }
-  }
-}
-
 function fileLabel(item: AttachmentRecord): string {
   if (item.kind === "pdf") return "PDF";
   return "文本";
@@ -122,14 +104,6 @@ watch(
     syncStreamingHtml();
     void scrollToBottom(true);
   },
-);
-
-watch(
-  () => [props.conversationId, props.messages.length] as const,
-  () => {
-    loadPreviews();
-  },
-  { immediate: true },
 );
 
 watch(
@@ -267,8 +241,9 @@ defineExpose({ scrollToBottom });
           <div v-if="(message.attachments ?? []).some((item) => item.kind === 'image')" class="flex flex-wrap justify-end gap-1.5">
             <template v-for="item in message.attachments ?? []" :key="item.id">
               <img
-                v-if="item.kind === 'image' && previews[item.id]"
-                :src="previews[item.id]"
+                v-if="item.kind === 'image'"
+                :src="attachmentAssetUrl(item.id)"
+                loading="lazy"
                 :alt="item.original_name"
                 class="attachment-thumb h-24 max-w-[180px] cursor-zoom-in rounded-[var(--radius-md)] border border-white/30 object-cover"
               />

@@ -82,6 +82,7 @@ function addStaged(item: StagedAttachment) {
 
 function removeStaged(id: string) {
   staged.value = staged.value.filter((item) => item.id !== id);
+  void api.removeStagedAttachment(id).catch(() => {});
 }
 
 function readAsDataUrl(file: File): Promise<string> {

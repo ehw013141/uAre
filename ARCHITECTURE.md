@@ -48,8 +48,8 @@ apps/desktop             Tauri 2 + Vue 3 + TypeScript + Tailwind CSS
   src/                   首次唤醒卡片 / 极简单窗聊天（ChatShell 编排 + SidebarList + MessageStream + ToolActivityBar + ApprovalCard + SettingsDrawer + MemoryDrawer）
   src/composables/       useChatRuntime（全局流事件路由、未读与代次门禁）
   src/utils/             sound（Web Audio 轻提示音）
-  src-tauri/             lib.rs 启动与挂载 / runtime.rs 并发任务表与可见性状态机 / tray.rs 托盘、热键、闪烁 / commands.rs IPC 命令
-crates/uare-storage      纯 Rust 能力层
+  src-tauri/             lib.rs 启动、挂载与 `uare-asset` 只读协议（仅放行登记为图片的附件，返回 Content-Type 与长缓存头）/ runtime.rs 并发任务表、可见性状态机与进程内附件暂存队列 / tray.rs 托盘、热键、闪烁 / commands.rs IPC 命令
+crates/uare-storage      纯同步本地存储层（无网络与异步运行时依赖）
   paths.rs               %APPDATA%\uAre 与 portable.flag 双模式
   bootstrap.rs           rust-embed 首次启动幂等展开（缺失才补齐）
   config.rs              config.toml 强类型读写，拒绝明文密钥
@@ -60,9 +60,10 @@ crates/uare-storage      纯 Rust 能力层
   policy.rs              伙伴 policy.toml 权限策略读写、缺省兜底、总是允许持久化与恢复默认、核心数据自保路径判定
   skills.rs              {data_dir}/skills/<name>/SKILL.md 扫描、frontmatter 解析与按名读取（防路径穿越）
   workspace.rs           伙伴专属工作区初始化、防重名 slug 与路径规范化/越界校验
-  attachments.rs         附件暂存/落盘、图片缩放重编码、文本与 PDF 提取、受控缩略图读取
+  attachments.rs         附件纯内存暂存（StagedBlob：字节 + SHA-256）、blobs/{sha256}.{ext} 去重落盘、图片缩放重编码、文本与 PDF 提取、受控读取（双路径兼容旧版按会话目录）
   memory.rs              伙伴 MEMORY.md 三分区解析、进程内文件锁、容量守卫、隐私过滤与双层撤销
 crates/uare-engine       纯 Rust 对话能力层（零 UI 依赖）
+  provider.rs            模型服务 10 秒探针与 test_and_save_provider（仅 2xx 才写凭据与 config.toml，原属 uare-storage）
   prompt.rs              系统提示词组装（冷→热排布稳定前缀：SOUL → 模型元信息 → 文件权限 → 已启用技能 → 当前日期 → 新手引导 → 长期记忆，利于 Prompt Cache 命中）、policy 由调用方读一次传入
   sanitizer.rs           双路隐藏思维链流式清洗状态机
   shell.rs               run_shell 子进程执行：tokio::process 零轮询异步读取（512KB 上限、UTF-8）、超时与取消经 tokio::select! 联动 taskkill 强杀进程树
@@ -86,7 +87,10 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 ├── workspaces/   伙伴专属工作区（{agent_id}/，静默创建；workspace 权限仅限此处）
 └── data/
     ├── chat.db       对话、消息、附件索引与记忆修订（SQLite WAL）
-    └── attachments/  按会话存放的附件文件（_staging/ 为暂存区）
+    └── attachments/  附件文件
+        ├── blobs/              新版去重存储：{sha256}.{ext}（内容寻址，删会话按引用计数清理）
+        └── {conversation_id}/  旧版历史附件（只读兼容，仍可读取、分叉拷贝与随会话删除）
+    注：暂存区已迁入进程内存（AppState.staged_attachments，FIFO 上限 16）；启动时仍静默清理老版本遗留的 attachments/_staging/。
 ```
 
 `config.toml` 契约（`schema_version = 1`）：
@@ -117,6 +121,7 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - **Phase 2B-1（TASK-UARE-007）**：`[engine]` 配置段与钳制（60 步 / 110000 Token / 3 轮熔断，界面零参数）；启发式 Token 估算滑窗与 400 超长砍半静默重试；连续失败、原地打转、同文件拉锯三条确定性熔断；`conversations` 幂等追加 `parent_conversation_id`、`forked_from_message_id` 并支持从任意历史气泡事务级分叉（克隆消息、工具调用与附件文件，溯源标题实时 JOIN，零 `memory_revisions` 副作用）。
 - **Phase 2B-2（TASK-UARE-008）**：`run_shell` 受控命令执行（仅全局可见、超时/取消强杀进程树、输出截断）、`fetch_url` 轻量网页正文抓取（SSRF 校验与逐跳重定向复检、2MB 上限）、`SKILL.md` 两段式渐进加载（系统提示仅列已启用技能索引 + `read_skill` 按需读全文）、「总是允许」持久化审批与恢复默认审批。
 - **Phase P1 性能优化（TASK-UARE-P1-PERF）**：Prompt Cache 冷热重排与内存滞回滑窗锚点（`window_anchors`，高水位 100% 触发、一次性回落至约 70% 低水位）、旧工具结果条件折叠（仅折叠第 6 条之前的 `role: "tool"`，保留 `tool_call_id` 配对）；LLM 共用 `OnceLock` 单例 `reqwest::Client`，`fetch_url` 以自定义 `Resolve` 在 DNS 解析层拦截非公网地址；`ToolSession` 异步化与只读波次并发；`send_message` 经 `SendAck.user_message` 增量返回落库用户消息，前端取消发送后整表重载与无谓 `switch_agent` 写盘。
+- **Phase P2-A（TASK-UARE-P2A）**：`uare-storage` 彻底剥离 `reqwest`/`tokio` 回归纯同步层，探针迁入 `uare-engine/src/provider.rs`；附件暂存迁入进程内存，新附件按 SHA-256 落 `data/attachments/blobs/{sha256}.{ext}` 去重（分叉零拷贝复用、删会话按引用计数清理、兼容旧版 `{conversation_id}/` 路径）；Tauri 注册 `uare-asset` 只读协议替代前端 Base64 预览；`file_audit_logs` 加 500 条滚动上限并移除审批前跨伙伴 24 小时查询；全仓 ASCII 安全 ID 校验收敛为 `uare_storage::is_safe_id`。
 - **v0.2+**：记忆、技能、卡片等扩展，均须先过本宪法红线审查。
 
 ## 9. 变更纪律
@@ -126,6 +131,8 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - 每次改动以真实命令输出为准：`cargo fmt --check`、`cargo check`、`cargo test`、前端 `typecheck` / `build`、Tauri 本地验证。
 
 ## 10. 决策记录
+
+- Phase P2-A（TASK-UARE-P2A）：`uare-storage` 移除 `reqwest` 与 `tokio`，100% 纯同步本地能力层；`probe_provider` 与 `test_and_save_provider` 迁至 `uare-engine/src/provider.rs`（复用 `shared_llm_client()` + 10 秒 `tokio::time::timeout`，保留「仅 2xx 才保存凭据与 config.toml」铁律）；全仓唯一 `is_safe_id`（非空、≤64、ASCII 字母/数字/`-`/`_`），`skills.rs::safe_skill_name` 保持独立不收紧；附件暂存改进程内存 `AppState.staged_attachments`（FIFO 上限 16），发送时按内容哈希落 `data/attachments/blobs/{sha256}.{ext}` 去重，分叉对 blob 直接复用 `rel_path`、删会话按 `message_attachments` 引用计数归零才删物理文件，旧版 `{conversation_id}/` 路径保持只读、分叉拷贝与删除；`uare-asset` 自定义只读协议只放行 `kind == "image"` 的登记附件，返回准确 Content-Type 与 `Cache-Control: private, max-age=31536000, immutable`，`read_attachment_preview` 保留兼容但前端主路径不再调用；`file_audit_logs` 保留写入并在写入后按 rowid 滚动保留最近 500 条，`write_file` 审批前不再查跨伙伴 24 小时记录（`warning` 字段保留为 `None`）；`map_conversation` 仅在预览含换行或 Markdown 残留时回退清洗；未改任何 SQLite 表结构，未新增第三方 crate（SHA-256 复用工作区既有 `sha2`）。
 
 - Phase P1（TASK-UARE-P1-PERF）：系统提示词按「冷→热」重排，`policy` 由调用方读一次以 `&AgentPolicy` 传入；滑窗锚点存于 `AppState.window_anchors`（进程内，删除会话时清理），未触达 `max_context_tokens` 前前缀字节级稳定；`SendAck` 增量加 `user_message`（旧客户端忽略即可）；`uare-engine` 为既有 `tokio` 增加 `"process"` feature，`shell.rs` 改 `tokio::process`；`fetch_url` 不再自建 Tokio 运行时，SSRF 防护不降级（字面量 IP 校验 + DNS 解析器校验 + 逐跳复检）；存储层统一 `update_config` 读-改-写与 `write_atomic` 失败清理，未改表结构与迁移。
 

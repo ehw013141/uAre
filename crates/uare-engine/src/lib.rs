@@ -3,6 +3,7 @@ mod budget;
 pub mod client;
 pub mod memory_extractor;
 pub mod prompt;
+pub mod provider;
 pub mod sanitizer;
 pub mod shell;
 pub mod tools;
@@ -17,6 +18,7 @@ pub use client::{
     MessageAttachment, StreamError, StreamOutcome, ToolBridge, ToolCallRequest,
     ToolExecutionResult, ToolExecutor,
 };
+pub use provider::{probe_provider, test_and_save_provider};
 pub use tools::{ApprovalDecision, ToolExecution, ToolSession};
 
 /// LLM 请求共用的全局 HTTP Client：复用连接池，避免每次请求新建 TLS/连接。
