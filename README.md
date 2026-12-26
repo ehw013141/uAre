@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="apps/desktop/src-tauri/icons/icon.png" width="112" alt="uAre icon" />
+
 # uAre
 
 **一个把骨架做轻的本地桌面 AI Agent 聊天客户端**
