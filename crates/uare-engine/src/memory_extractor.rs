@@ -108,6 +108,7 @@ fn extraction_body(
     system: &str,
     user: &str,
     effort: Option<&str>,
+    max_completion_tokens: bool,
 ) -> serde_json::Value {
     let mut body = serde_json::json!({
         "model": model,
@@ -116,8 +117,13 @@ fn extraction_body(
             {"role": "user", "content": user},
         ],
         "stream": false,
-        "max_tokens": 400,
     });
+    // GPT-6 / o 系列等新模型拒收 max_tokens，只认 max_completion_tokens。
+    if max_completion_tokens {
+        body["max_completion_tokens"] = serde_json::json!(400);
+    } else {
+        body["max_tokens"] = serde_json::json!(400);
+    }
     if let Some(value) = effort {
         body["reasoning_effort"] = serde_json::json!(value);
     }
@@ -135,27 +141,14 @@ pub async fn extract_ops(
     let url = chat_completions_url(base_url);
     let client = crate::shared_llm_client();
 
-    // 首包显式关闭思考，避免推理模型把 max_tokens: 400 耗在思考阶段把 JSON 截断；
-    // 仅当服务端不认这个字段（400/422）时，降级为省略 reasoning_effort 重试一次。
-    let mut body = extraction_body(model, &system, &user, Some("none"));
-    let mut response = tokio::time::timeout(
-        Duration::from_secs(20),
-        client
-            .post(&url)
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("Bearer {}", api_key.trim()),
-            )
-            .json(&body)
-            .send(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-
-    if matches!(response.status().as_u16(), 400 | 422) {
-        body = extraction_body(model, &system, &user, None);
-        response = tokio::time::timeout(
+    // 首包显式关闭思考，避免推理模型把 token 预算耗在思考阶段把 JSON 截断；
+    // 服务端不认 reasoning_effort（400/422）时省略该字段重试；
+    // 仍被拒（典型是 GPT-6 / o 系列不认 max_tokens）时改用 max_completion_tokens 再试一次。
+    let variants: [(Option<&str>, bool); 3] = [(Some("none"), false), (None, false), (None, true)];
+    let mut success = None;
+    for (effort, max_completion_tokens) in variants {
+        let body = extraction_body(model, &system, &user, effort, max_completion_tokens);
+        let response = tokio::time::timeout(
             Duration::from_secs(20),
             client
                 .post(&url)
@@ -169,11 +162,15 @@ pub async fn extract_ops(
         .await
         .ok()?
         .ok()?;
+        if response.status().is_success() {
+            success = Some(response);
+            break;
+        }
+        if !matches!(response.status().as_u16(), 400 | 422) {
+            return None;
+        }
     }
-
-    if !response.status().is_success() {
-        return None;
-    }
+    let response = success?;
     let value: serde_json::Value = response.json().await.ok()?;
     let content = value["choices"][0]["message"]["content"].as_str()?;
     Some(parse_ops(content))
@@ -232,10 +229,74 @@ mod tests {
 
     #[test]
     fn extraction_body_omits_temperature_and_caps_tokens() {
-        let body = extraction_body("deepseek-flash", "sys", "usr", None);
+        let body = extraction_body("deepseek-flash", "sys", "usr", None, false);
         assert_eq!(body["max_tokens"], 400);
+        assert!(body.get("max_completion_tokens").is_none());
         assert!(body.get("temperature").is_none());
         assert!(body.get("reasoning_effort").is_none());
+
+        let new_body = extraction_body("gpt-6-luna", "sys", "usr", None, true);
+        assert_eq!(new_body["max_completion_tokens"], 400);
+        assert!(new_body.get("max_tokens").is_none());
+    }
+
+    #[tokio::test]
+    async fn extract_ops_falls_back_to_max_completion_tokens_when_max_tokens_rejected() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel::<String>();
+        let server = std::thread::spawn(move || {
+            for attempt in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let body = read_http_body(&mut stream);
+                tx.send(body).unwrap();
+                if attempt < 2 {
+                    let payload = "{\"error\":{\"message\":\"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.\"}}";
+                    let response = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                } else {
+                    let content =
+                        "{\"ops\":[{\"op\":\"add\",\"category\":\"about\",\"text\":\"我叫阿泽\"}]}";
+                    let payload =
+                        serde_json::json!({"choices": [{"message": {"content": content}}]})
+                            .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let ops = extract_ops(
+            &format!("http://{addr}"),
+            "gpt-6-luna",
+            "test-key",
+            "## 关于你\n- 我叫阿泽\n",
+            "用户：我叫阿泽",
+        )
+        .await
+        .unwrap();
+        assert_eq!(ops.len(), 1);
+        let first = rx.recv().unwrap();
+        let second = rx.recv().unwrap();
+        let third = rx.recv().unwrap();
+        server.join().unwrap();
+        assert!(first.contains("\"max_tokens\":400"), "{first}");
+        assert!(second.contains("\"max_tokens\":400"), "{second}");
+        assert!(!second.contains("reasoning_effort"), "{second}");
+        assert!(third.contains("\"max_completion_tokens\":400"), "{third}");
+        assert!(!third.contains("\"max_tokens\""), "{third}");
     }
 
     #[test]

@@ -29,25 +29,34 @@ fn map_reqwest(err: reqwest::Error) -> StorageError {
     StorageError::Provider("连接服务时出了点问题，请检查网络或服务地址后重试。".to_string())
 }
 
-pub async fn probe_provider(
-    base_url: &str,
-    model: &str,
-    api_key: &str,
-) -> Result<(), StorageError> {
-    let url = chat_completions_url(base_url);
-    let body = serde_json::json!({
+fn probe_body(model: &str, max_completion_tokens: bool) -> serde_json::Value {
+    let mut body = serde_json::json!({
         "model": model,
         "messages": [{"role": "user", "content": "hi"}],
-        "max_tokens": 1
     });
+    // GPT-6 / o 系列等新模型拒收 max_tokens，必须改用 max_completion_tokens；
+    // 老服务端不认这个新字段，所以默认仍发 max_tokens，只在被拒时降级重试一次。
+    if max_completion_tokens {
+        body["max_completion_tokens"] = serde_json::json!(1);
+    } else {
+        body["max_tokens"] = serde_json::json!(1);
+    }
+    body
+}
 
+async fn send_probe(
+    url: &str,
+    model: &str,
+    api_key: &str,
+    max_completion_tokens: bool,
+) -> Result<(u16, String), StorageError> {
     let request = crate::shared_llm_client()
-        .post(&url)
+        .post(url)
         .header(
             reqwest::header::AUTHORIZATION,
             format!("Bearer {}", api_key.trim()),
         )
-        .json(&body)
+        .json(&probe_body(model, max_completion_tokens))
         .send();
 
     let response = tokio::time::timeout(PROBE_TIMEOUT, request)
@@ -57,18 +66,72 @@ pub async fn probe_provider(
         })?
         .map_err(map_reqwest)?;
 
-    let status = response.status();
-    if status.is_success() {
-        return Ok(());
-    }
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    Ok((status, body))
+}
 
-    let message = match status.as_u16() {
+fn max_tokens_rejected(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("max_tokens") || lower.contains("max_completion_tokens")
+}
+
+fn upstream_excerpt(body: &str) -> String {
+    let text = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/error/message")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| value.get("message").and_then(serde_json::Value::as_str))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| body.trim().to_string());
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut: String = cleaned.chars().take(160).collect();
+    if cleaned.chars().count() > 160 {
+        format!("{cut}…")
+    } else {
+        cut
+    }
+}
+
+fn status_error(code: u16, body: &str) -> StorageError {
+    let message = match code {
         401 | 403 => "访问密钥无效或没有权限，请检查后重试。".to_string(),
         404 => "服务地址或模型名称可能填错了，请核对后再试。".to_string(),
         429 => "请求太频繁或额度不足，请稍后再试。".to_string(),
+        400 | 422 => {
+            let excerpt = upstream_excerpt(body);
+            if excerpt.is_empty() {
+                format!("模型服务没有接受这次请求（{code}），请核对模型名称和参数后再试。")
+            } else {
+                format!("模型服务没有接受这次请求（{code}）：{excerpt}")
+            }
+        }
         code => format!("服务暂时没有正常响应（{code}），请稍后再试。"),
     };
-    Err(StorageError::Provider(message))
+    StorageError::Provider(message)
+}
+
+pub async fn probe_provider(
+    base_url: &str,
+    model: &str,
+    api_key: &str,
+) -> Result<(), StorageError> {
+    let url = chat_completions_url(base_url);
+    let (status, body) = send_probe(&url, model, api_key, false).await?;
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    if matches!(status, 400 | 422) && max_tokens_rejected(&body) {
+        let (status, body) = send_probe(&url, model, api_key, true).await?;
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+        return Err(status_error(status, &body));
+    }
+    Err(status_error(status, &body))
 }
 
 pub async fn test_and_save_provider(
@@ -128,6 +191,89 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    async fn spawn_mock_body_server(status: u16, body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 {status} MOCK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    async fn spawn_max_tokens_rejecting_server(
+    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            for attempt in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                tx.send(String::from_utf8_lossy(&buf[..n]).to_string()).ok();
+                let (status, body) = if attempt == 0 {
+                    (
+                        "400 Bad Request",
+                        "{\"error\":{\"message\":\"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.\"}}",
+                    )
+                } else {
+                    ("200 OK", "{\"choices\":[]}")
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn probe_retries_with_max_completion_tokens_when_max_tokens_is_rejected() {
+        let (base, mut rx) = spawn_max_tokens_rejecting_server().await;
+        let ok = probe_provider(&base, "gpt-6-luna", "sk-test").await;
+        assert!(
+            ok.is_ok(),
+            "改用 max_completion_tokens 后应当通过: {:?}",
+            ok
+        );
+
+        let first = rx.recv().await.unwrap();
+        let second = rx.recv().await.unwrap();
+        assert!(first.contains("\"max_tokens\":1"), "{first}");
+        assert!(!first.contains("max_completion_tokens"), "{first}");
+        assert!(second.contains("\"max_completion_tokens\":1"), "{second}");
+        assert!(!second.contains("\"max_tokens\""), "{second}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn probe_surfaces_upstream_error_message_on_400() {
+        let base =
+            spawn_mock_body_server(400, "{\"error\":{\"message\":\"model not found: gpt-x\"}}")
+                .await;
+        let err = probe_provider(&base, "gpt-x", "sk-test")
+            .await
+            .expect_err("400 不应通过");
+        let StorageError::Provider(text) = err else {
+            panic!("应映射为 StorageError::Provider，实际: {err:?}");
+        };
+        assert!(text.contains("400"), "{text}");
+        assert!(text.contains("model not found: gpt-x"), "{text}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

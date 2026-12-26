@@ -106,7 +106,7 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 
 ## 7. 连接与凭据
 
-- 连通测试固定为 `POST <base_url>/chat/completions`，超时 10 秒，请求体 `{"model", "messages":[{"role":"user","content":"hi"}], "max_tokens":1}`。
+- 连通测试固定为 `POST <base_url>/chat/completions`，超时 10 秒，请求体 `{"model", "messages":[{"role":"user","content":"hi"}], "max_tokens":1}`；若 400/422 且错误提到 `max_tokens`（GPT-6 / o 系列拒收该字段），自动改用 `max_completion_tokens:1` 重试一次。400/422 的报错会附带上游 `error.message` 摘要，不再吞掉原因。
 - `base_url` 规范化：去尾部 `/`，并折叠误贴的 `/chat/completions` 后缀。
 - 仅当探针返回 2xx 才写入凭据与配置；失败一律映射为大白话中文错误且零写入。
 - 凭据位置：Service `uAre.desktop`，User `provider.default.api_key`。
