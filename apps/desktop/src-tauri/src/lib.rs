@@ -35,9 +35,17 @@ fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// `uare-asset` 只读协议：仅允许读取数据库中登记为图片的附件。
+/// `uare-asset` 只读协议：`agent-avatar/<agent_id>` 读取伙伴头像，其余路径按附件 id 读取图片附件。
 fn asset_bytes(app: &tauri::AppHandle, path: &str) -> Result<(String, Vec<u8>), u16> {
     let raw = path.trim_start_matches('/');
+    if let Some(rest) = raw.strip_prefix("agent-avatar/") {
+        let agent_id = percent_decode(rest).ok_or(400u16)?;
+        if !uare_storage::is_safe_id(&agent_id) {
+            return Err(400);
+        }
+        let paths = AppPaths::resolve();
+        return uare_storage::agents::read_avatar_bytes(&paths.data_dir, &agent_id).ok_or(404u16);
+    }
     let attachment_id = percent_decode(raw).ok_or(400u16)?;
     if !uare_storage::is_safe_id(&attachment_id) {
         return Err(400);
@@ -162,6 +170,11 @@ pub fn run() {
             commands::read_agent_soul,
             commands::apply_soul_template,
             commands::switch_agent,
+            commands::complete_initial_setup,
+            commands::pick_and_set_agent_avatar,
+            commands::clear_agent_avatar,
+            commands::update_agent_name,
+            commands::clear_api_key,
             commands::open_data_dir,
             commands::list_conversations,
             commands::create_conversation,
@@ -273,12 +286,15 @@ mod tests {
         assert_eq!(agent.id, "writer");
         assert_eq!(agent.name, "写作搭子");
         assert!(prompt.contains("我是写作搭子"));
-        assert!(!prompt.contains("我是小芽"));
+        assert!(prompt.contains("你当前的名字是：写作搭子。"));
+        assert!(!prompt.contains("你当前的名字是：伙伴。"));
 
         let (other, other_prompt) = prompt_for(&dir, &xiaoya);
         assert_eq!(other.id, "default");
-        assert!(other_prompt.contains("我是小芽"));
+        assert_eq!(other.name, "伙伴");
+        assert!(other_prompt.contains("你当前的名字是：伙伴。"));
         assert!(!other_prompt.contains("我是写作搭子"));
+        assert!(!other_prompt.contains("你当前的名字是：写作搭子。"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

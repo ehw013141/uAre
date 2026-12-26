@@ -108,10 +108,14 @@ mod tests {
         assert!(!dir.join("agents/xiaoman").exists());
 
         let default_soul = fs::read_to_string(dir.join("agents/default/SOUL.md")).unwrap();
-        assert!(default_soul.contains("我是小芽"));
+        assert!(default_soul.contains("我是一个元气、轻快的成长搭子"));
         assert!(default_soul.contains("干活永远排第一"));
         assert!(default_soul.contains("SKILL.md"));
         assert!(!default_soul.contains("小满"));
+        assert!(!default_soul.contains("小芽"));
+        let default_onboarding =
+            fs::read_to_string(dir.join("agents/default/onboarding.md")).unwrap();
+        assert!(!default_onboarding.contains("小芽"));
 
         let policy = crate::policy::load_policy(&dir, "default").unwrap();
         assert_eq!(policy.scope, crate::policy::PermissionScope::Workspace);

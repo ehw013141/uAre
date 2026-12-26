@@ -34,7 +34,8 @@ pub fn list_soul_templates() -> Vec<SoulTemplate> {
         SoulTemplate {
             id: GUIDED_ID.to_string(),
             name: "引导学习型".to_string(),
-            description: "默认推荐：保留小芽的亲切底色，干活时顺手点拨一句 Agent 用法".to_string(),
+            description: "默认推荐：保留亲切的成长搭子底色，干活时顺手点拨一句 Agent 用法"
+                .to_string(),
             content: guided_soul(),
         },
         SoulTemplate {
@@ -105,7 +106,8 @@ mod tests {
 
         let guided = &templates[0];
         assert_eq!(guided.name, "引导学习型");
-        assert!(guided.content.contains("小芽"));
+        assert!(guided.content.contains("成长搭子"));
+        assert!(!guided.content.contains("小芽"));
         assert!(guided.content.contains("Agent"));
         assert!(!guided.content.is_empty());
 

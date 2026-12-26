@@ -58,6 +58,27 @@ async function onConnected(state: BootstrapState) {
   }
 }
 
+async function onSetupCompleted() {
+  try {
+    const state = await api.bootstrapState();
+    boot.value = state;
+    await loadAgent();
+  } catch (err) {
+    showToast(errorText(err));
+  }
+}
+
+function onAgentUpdated(meta: AgentMeta) {
+  if (active.value && active.value.id === meta.id) active.value = meta;
+  presets.value = presets.value.map((item) => (item.id === meta.id ? meta : item));
+}
+
+function onKeyCleared() {
+  if (!boot.value) return;
+  boot.value = { ...boot.value, has_api_key: false };
+  showToast("本地密钥已清除");
+}
+
 function onPreferences(payload: {
   reasoning_effort: ReasoningEffort;
   notifications: NotificationsConfig;
@@ -93,7 +114,13 @@ onMounted(init);
       </button>
     </div>
 
-    <OnboardingCard v-else-if="boot && !boot.has_api_key" @connected="onConnected" />
+    <OnboardingCard
+      v-else-if="boot && (!boot.has_api_key || !boot.setup_completed)"
+      :has-api-key="boot.has_api_key"
+      :provider="boot.provider"
+      @connected="onConnected"
+      @completed="onSetupCompleted"
+    />
 
     <ChatShell
       v-else-if="boot && active"
@@ -102,6 +129,8 @@ onMounted(init);
       :provider="boot.provider"
       :notifications="boot.notifications"
       @preferences-updated="onPreferences"
+      @agent-updated="onAgentUpdated"
+      @key-cleared="onKeyCleared"
       @toast="showToast"
     />
 

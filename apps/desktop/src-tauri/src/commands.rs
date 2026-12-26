@@ -16,8 +16,9 @@ use uare_engine::{
     test_and_save_provider as engine_test_and_save, ApprovalDecision, ErrorAction, ErrorGraceful,
 };
 use uare_storage::agents::{
-    instantiate_preset, list_agents, read_active_agent, read_agent,
-    switch_agent as storage_switch_agent,
+    clear_agent_avatar as storage_clear_agent_avatar, instantiate_preset, list_agents,
+    read_active_agent, read_agent, set_agent_avatar, switch_agent as storage_switch_agent,
+    update_agent_greeting, update_agent_name as storage_update_agent_name, DEFAULT_AGENT_NAME,
 };
 use uare_storage::attachments::{self, StagedAttachment, StagedBlob};
 use uare_storage::db::{ChatDb, Conversation, MemoryRevision, Message, MessageToolCall};
@@ -99,6 +100,7 @@ pub struct BootstrapState {
     active_agent_id: String,
     provider: ProviderConfig,
     notifications: NotificationsConfig,
+    setup_completed: bool,
 }
 
 #[derive(Serialize)]
@@ -397,11 +399,41 @@ pub fn undo_memory_revision(
     Ok(revision)
 }
 
+/// 老用户兼容：已有引导完成标记或历史对话时，自动视为已完成初始化并回写配置。
+fn resolve_setup_completed(
+    data_dir: &Path,
+    db: &ChatDb,
+    setup_completed: bool,
+    onboarding_completed: bool,
+) -> bool {
+    if setup_completed {
+        return true;
+    }
+    let has_history = onboarding_completed
+        || db
+            .list_conversations()
+            .map(|items| !items.is_empty())
+            .unwrap_or(false);
+    if !has_history {
+        return false;
+    }
+    let _ = update_config(data_dir, |cfg| {
+        cfg.active.setup_completed = true;
+    });
+    true
+}
+
 #[tauri::command]
-pub fn get_bootstrap_state() -> Result<BootstrapState, String> {
+pub fn get_bootstrap_state(state: State<'_, crate::AppState>) -> Result<BootstrapState, String> {
     let (paths, _report, cfg) = bootstrap_app().map_err(msg)?;
     let initialized =
         paths.config_file().is_file() && paths.data_dir.join("agents/default/agent.toml").is_file();
+    let setup_completed = resolve_setup_completed(
+        &paths.data_dir,
+        &state.db,
+        cfg.active.setup_completed,
+        cfg.active.onboarding_completed,
+    );
     Ok(BootstrapState {
         initialized,
         has_api_key: vault::has_api_key(),
@@ -410,7 +442,97 @@ pub fn get_bootstrap_state() -> Result<BootstrapState, String> {
         active_agent_id: cfg.active.agent_id.clone(),
         provider: cfg.provider,
         notifications: cfg.notifications,
+        setup_completed,
     })
+}
+
+/// 收尾首次引导：写入伙伴名字（留空则启用默认「小芽」）、套用人设模板并标记初始化完成。
+#[tauri::command]
+pub fn complete_initial_setup(
+    agent_name: Option<String>,
+    template_id: Option<String>,
+) -> Result<AgentMeta, String> {
+    let (paths, _report, _cfg) = bootstrap_app().map_err(msg)?;
+    let data_dir = &paths.data_dir;
+    instantiate_preset(data_dir, "default").map_err(msg)?;
+    let chosen = agent_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(DEFAULT_AGENT_NAME);
+    let renamed = storage_update_agent_name(data_dir, "default", chosen).map_err(msg)?;
+    let greeting = format!(
+        "嗨，我是{}！今天也来陪你一起把想做的事理清楚～",
+        renamed.name
+    );
+    update_agent_greeting(data_dir, "default", &greeting).map_err(msg)?;
+    if let Some(template) = template_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        soul_templates::apply_soul_template(data_dir, "default", template).map_err(msg)?;
+    }
+    update_config(data_dir, |cfg| {
+        cfg.active.agent_id = "default".to_string();
+        cfg.active.setup_completed = true;
+    })
+    .map_err(msg)?;
+    read_agent(data_dir, "default").map_err(msg)
+}
+
+/// 收起系统图片选择框，裁切缩放后写入伙伴头像；用户取消时返回 `None`。
+#[tauri::command]
+pub async fn pick_and_set_agent_avatar(
+    app: AppHandle,
+    agent_id: String,
+) -> Result<Option<AgentMeta>, String> {
+    let mut builder = app
+        .dialog()
+        .file()
+        .add_filter("图片", &["png", "jpg", "jpeg", "webp"]);
+    if let Some(window) = app.get_webview_window("main") {
+        builder = builder.set_parent(&window);
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    builder.pick_file(move |choice| {
+        let _ = tx.send(choice);
+    });
+    let selected = rx
+        .await
+        .map_err(|_| "图片选择窗口意外关闭了，请再试一次。".to_string())?;
+    let Some(file) = selected else {
+        return Ok(None);
+    };
+    let path = file
+        .into_path()
+        .map_err(|_| "选中的图片读不出来，换一张试试。".to_string())?;
+    let paths = AppPaths::resolve();
+    let data_dir = paths.data_dir.clone();
+    let meta = tokio::task::spawn_blocking(move || {
+        set_agent_avatar(&data_dir, &agent_id, &path).map_err(msg)
+    })
+    .await
+    .map_err(|_| "头像处理意外中断了，请重试。".to_string())??;
+    Ok(Some(meta))
+}
+
+#[tauri::command]
+pub fn clear_agent_avatar(agent_id: String) -> Result<AgentMeta, String> {
+    let paths = AppPaths::resolve();
+    storage_clear_agent_avatar(&paths.data_dir, &agent_id).map_err(msg)
+}
+
+#[tauri::command]
+pub fn update_agent_name(agent_id: String, name: String) -> Result<AgentMeta, String> {
+    let paths = AppPaths::resolve();
+    storage_update_agent_name(&paths.data_dir, &agent_id, &name).map_err(msg)
+}
+
+/// 清除本机保存的访问密钥，方便用户解绑密钥或本地复测首次引导。
+#[tauri::command]
+pub fn clear_api_key() -> Result<(), String> {
+    vault::delete_api_key().map_err(msg)
 }
 
 #[tauri::command]

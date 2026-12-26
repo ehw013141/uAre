@@ -3,6 +3,7 @@ schema_version = 1
 [active]
 agent_id = "default"
 onboarding_completed = false
+setup_completed = false
 
 [provider]
 preset = "deepseek"

@@ -1,12 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch, type ComponentPublicInstance } from "vue";
 import { api, errorText, type AgentMeta, type Conversation, type GracefulError } from "../api";
-import {
-  avatarColor,
-  formatTime,
-  phaseText,
-  type ConversationRuntime,
-} from "../composables/useChatRuntime";
+import { formatTime, phaseText, type ConversationRuntime } from "../composables/useChatRuntime";
+import AgentAvatar from "./AgentAvatar.vue";
 
 const props = defineProps<{
   conversations: Conversation[];
@@ -45,6 +41,20 @@ const visibleConversations = computed(() =>
     (conv) => searchIds.value === null || searchIds.value.includes(conv.id),
   ),
 );
+
+function agentAvatarFor(agentId: string): string | null | undefined {
+  return (
+    props.presets.find((item) => item.id === agentId)?.avatar ??
+    (props.agent.id === agentId ? props.agent.avatar : null)
+  );
+}
+
+function agentVersionFor(agentId: string): number | null | undefined {
+  return (
+    props.presets.find((item) => item.id === agentId)?.avatar_version ??
+    (props.agent.id === agentId ? props.agent.avatar_version : null)
+  );
+}
 
 const partnerOptions = computed(() => {
   const others = props.presets.filter((item) => item.id !== props.agent.id);
@@ -239,12 +249,7 @@ defineExpose({ closeOverlay });
               class="flex w-full items-center gap-2 rounded-[var(--radius-xs)] px-2 py-1.5 text-left text-[12px] text-ink hover:bg-[var(--surface-hover)]"
               @click="chooseNewChat(agent)"
             >
-              <span
-                class="flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-md)] text-[10px] font-semibold text-white"
-                :style="{ backgroundColor: avatarColor(agent.id) }"
-              >
-                {{ agent.name.slice(0, 1) }}
-              </span>
+              <AgentAvatar :agent="agent" size="xs" />
               <span class="min-w-0 flex-1 truncate">{{ agent.name }}</span>
               <span v-if="agent.id === props.agent.id" class="shrink-0 text-[9px] leading-none text-muted"
                 >当前</span
@@ -299,12 +304,15 @@ defineExpose({ closeOverlay });
         <template v-else>
           <div class="flex items-start gap-2">
             <div class="relative mt-0.5 shrink-0">
-              <span
-                class="flex h-7 w-7 items-center justify-center rounded-[var(--radius-md)] text-[11px] font-semibold text-white"
-                :style="{ backgroundColor: avatarColor(conv.agent_id) }"
-              >
-                {{ (conv.agent_name || conv.agent_id).slice(0, 1) }}
-              </span>
+              <AgentAvatar
+                :agent="{
+                  id: conv.agent_id,
+                  name: conv.agent_name || conv.agent_id,
+                  avatar: agentAvatarFor(conv.agent_id),
+                  avatar_version: agentVersionFor(conv.agent_id),
+                }"
+                size="sm"
+              />
               <span
                 v-if="runtimes[conv.id]"
                 class="breathing-dot absolute -bottom-0.5 -right-0.5 h-[7px] w-[7px] rounded-full bg-[#12B76A] ring-2 ring-white"

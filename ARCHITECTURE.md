@@ -16,7 +16,7 @@ uAre 是一个**本地优先、单窗轻量、可携带**的桌面 AI 伙伴：
 2. 双模式数据：默认落在 `%APPDATA%\uAre\`；可执行文件同级放置 `portable.flag` 时落在同级 `.\data\`。
 3. 底模可升级、用户数据零丢失：内嵌模板只在“目标不存在”时展开，永不覆盖用户文件。
 4. 凭据隔离：访问密钥只存 Windows Credential Manager，任何配置文件、日志、界面回传都不含明文密钥。
-5. 单 Agent 默认起步：全新数据目录只初始化 1 个默认伙伴（`default`，小芽）；底层多伙伴目录隔离与切换能力保留，老用户已有的多个伙伴原样兼容；另提供 `引导学习型` / `空白自定义` 两套极简初始人设模板，可随时在设置里套用。
+5. 单 Agent 默认起步：全新数据目录只初始化 1 个默认伙伴（`default`），模板不写死称呼，只有在首次引导留空或跳过时才启用默认名「小芽」；底层多伙伴目录隔离与切换能力保留，老用户已有的多个伙伴原样兼容；另提供 `引导学习型` / `空白自定义` 两套极简初始人设模板，可随时在设置里套用。
 6. 全界面大白话：面向普通用户，不出现工程术语与内部实现名词。
 
 ## 3. 非目标（红线）
@@ -45,15 +45,15 @@ uAre 是一个**本地优先、单窗轻量、可携带**的桌面 AI 伙伴：
 
 ```
 apps/desktop             Tauri 2 + Vue 3 + TypeScript + Tailwind CSS
-  src/                   首次唤醒卡片 / 极简单窗聊天（ChatShell 编排 + SidebarList + MessageStream + ToolActivityBar + ApprovalCard + SettingsDrawer + MemoryDrawer）
+  src/                   两步式首次引导卡片（连接模型 → 起名字/头像/人设）/ 极简单窗聊天（ChatShell 编排 + SidebarList + MessageStream + ToolActivityBar + ApprovalCard + SettingsDrawer + MemoryDrawer + AgentAvatar）
   src/composables/       useChatRuntime（全局流事件路由、未读与代次门禁）
   src/utils/             sound（Web Audio 轻提示音）
-  src-tauri/             lib.rs 启动、挂载与 `uare-asset` 只读协议（仅放行登记为图片的附件，返回 Content-Type 与长缓存头）/ runtime.rs 并发任务表、可见性状态机、审批登记与进程内附件暂存队列 / tray.rs 托盘、热键、闪烁 / commands.rs 纯 IPC 转发与桌面壳（`DesktopApprovalGate` + `DesktopRunnerHooks` + `ReservationGuard`，只负责事件发射、审批交互与注入凭据）
+  src-tauri/             lib.rs 启动、挂载与 `uare-asset` 只读协议（`/agent-avatar/<agent_id>` 读取伙伴头像；其余按附件 id 仅放行登记为图片的附件；返回 Content-Type，成功 `private, max-age=31536000, immutable`、错误态 `no-store`）/ runtime.rs 并发任务表、可见性状态机、审批登记与进程内附件暂存队列 / tray.rs 托盘、热键、闪烁 / commands.rs 纯 IPC 转发与桌面壳（`DesktopApprovalGate` + `DesktopRunnerHooks` + `ReservationGuard`，只负责事件发射、审批交互与注入凭据）
 crates/uare-storage      纯同步本地存储层（无网络与异步运行时依赖）
   paths.rs               %APPDATA%\uAre 与 portable.flag 双模式
   bootstrap.rs           rust-embed 首次启动幂等展开（缺失才补齐）
   config.rs              config.toml 强类型读写，拒绝明文密钥
-  agents.rs              伙伴资料卡、官方模板列举、按需实例化、切换与已有本地伙伴兼容列举
+  agents.rs              伙伴资料卡（含可选 `avatar` 文件名与读取时填充的 `avatar_version`）、官方模板列举、按需实例化、切换、已有本地伙伴兼容列举、头像 256×256 中心裁切落盘/清除与改名
   soul_templates.rs      初始人设模板清单（引导学习型 / 空白自定义）读取与套用写入
   vault.rs               Windows Credential Manager 封装
   db.rs                  SQLite（WAL）多会话、消息、附件索引、记忆修订、工具调用记录、文件修改台账、未读计数与 FTS5 检索
@@ -64,7 +64,7 @@ crates/uare-storage      纯同步本地存储层（无网络与异步运行时�
   memory.rs              伙伴 MEMORY.md 三分区解析、进程内文件锁、容量守卫、隐私过滤与双层撤销
 crates/uare-engine       纯 Rust 对话能力层（零 UI 依赖）
   provider.rs            模型服务 10 秒探针与 test_and_save_provider（仅 2xx 才写凭据与 config.toml，原属 uare-storage）
-  prompt.rs              系统提示词组装（冷→热排布稳定前缀：SOUL → 模型元信息 → 文件权限 → 已启用技能 → 当前日期 → 新手引导 → 长期记忆，利于 Prompt Cache 命中）、policy 由调用方读一次传入
+  prompt.rs              系统提示词组装（冷→热排布稳定前缀：SOUL → 身份段「你当前的名字是：{agent.name}。」→ 模型元信息 → 文件权限 → 已启用技能 → 当前日期 → 新手引导 → 长期记忆，利于 Prompt Cache 命中）、policy 由调用方读一次传入
   sanitizer.rs           双路隐藏思维链流式清洗状态机
   shell.rs               run_shell 子进程执行：tokio::process 零轮询异步读取（512KB 上限、UTF-8）、超时与取消经 tokio::select! 联动 taskkill 强杀进程树
   web.rs                 fetch_url（async）：仅 http/https、传输层自定义 DNS 解析器拦截内网/回环/混合地址（防 DNS Rebinding）、字面量 IP 逐跳复检、最多 5 跳、2MB 流式上限与 HTML 正文提取
@@ -83,7 +83,7 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 <data_dir>/
 ├── config.toml
 ├── agents/
-│   └── default/  agent.toml  SOUL.md  onboarding.md  MEMORY.md  policy.toml
+│   └── default/  agent.toml  SOUL.md  onboarding.md  MEMORY.md  policy.toml  avatar.{png|jpg|webp}（可选）
 ├── skills/       本地技能目录（预留）
 ├── workspaces/   伙伴专属工作区（{agent_id}/，静默创建；workspace 权限仅限此处）
 └── data/
@@ -96,7 +96,7 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 
 `config.toml` 契约（`schema_version = 1`）：
 
-- `[active]`：`agent_id`、`onboarding_completed`
+- `[active]`：`agent_id`、`onboarding_completed`、`setup_completed`（`#[serde(default)]`，与引导完成标记相互独立；旧配置缺字段时若 `onboarding_completed == true` 或 `chat.db` 已有对话记录则自动视为已完成并回写，绝不拉老用户回引导页）
 - `[provider]`：`preset`、`base_url`、`model`、`reasoning_effort`（`none | low | medium | high`，默认 `low`）
 - `[notifications]`：`sound_enabled`、`flash_enabled`、`toast_enabled`（默认均为 `true`）
 - `[memory]`：`auto_remember`（默认 `true`，缺省兼容旧配置）
@@ -124,6 +124,7 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - **Phase P1 性能优化（TASK-UARE-P1-PERF）**：Prompt Cache 冷热重排与内存滞回滑窗锚点（`window_anchors`，高水位 100% 触发、一次性回落至约 70% 低水位）、旧工具结果条件折叠（仅折叠第 6 条之前的 `role: "tool"`，保留 `tool_call_id` 配对）；LLM 共用 `OnceLock` 单例 `reqwest::Client`，`fetch_url` 以自定义 `Resolve` 在 DNS 解析层拦截非公网地址；`ToolSession` 异步化与只读波次并发；`send_message` 经 `SendAck.user_message` 增量返回落库用户消息，前端取消发送后整表重载与无谓 `switch_agent` 写盘。
 - **Phase P2-A（TASK-UARE-P2A）**：`uare-storage` 彻底剥离 `reqwest`/`tokio` 回归纯同步层，探针迁入 `uare-engine/src/provider.rs`；附件暂存迁入进程内存，新附件按 SHA-256 落 `data/attachments/blobs/{sha256}.{ext}` 去重（分叉零拷贝复用、删会话按引用计数清理、兼容旧版 `{conversation_id}/` 路径）；Tauri 注册 `uare-asset` 只读协议替代前端 Base64 预览；`file_audit_logs` 加 500 条滚动上限并移除审批前跨伙伴 24 小时查询；全仓 ASCII 安全 ID 校验收敛为 `uare_storage::is_safe_id`。
 - **Phase P2-B（TASK-UARE-P2B）**：会话编排下沉 `uare-engine::runner`（零 Tauri 依赖，`api_key` 由调用方注入），`commands.rs` 瘦身为纯 IPC 转发与桌面适配壳；最近 3 轮用户图片收敛为 `ACTIVE_IMAGE_USER_ROUNDS` 单一事实源；`client.rs` 400 重试折叠载荷同步写回收口；补齐脱离 Tauri 的引擎端到端集成测试。
+- **Phase P2-C（TASK-UARE-UX-AVATAR-ONBOARDING）**：`config.toml` `[active]` 增量追加 `setup_completed`；`agent.toml` 增量追加可选 `avatar`（仅文件名）并由读取时 mtime 填充 `avatar_version`；`uare-asset` 新增 `/agent-avatar/<agent_id>` 只读路由；伙伴头像上传（`image` crate 中心方裁 256×256，含透明通道存 PNG，其余 85% JPEG，原子落盘并清理旧扩展名）、清除与改名 IPC；`prompt.rs` 身份段注入当前名字；模板 `SOUL.md`/`onboarding.md` 去除「小芽」硬编码，默认名仅在引导留空或跳过时启用；首次引导改两步式（连接模型 → 起名字/头像/人设）并支持清除本地密钥回到引导；任务栏/输入区改 WeChat 风格贴底滚动与「回到底部」悬浮胶囊。零新依赖、零 DB Schema 变更、无自动更新。
 - **v0.2+**：记忆、技能、卡片等扩展，均须先过本宪法红线审查。
 
 ## 9. 变更纪律
@@ -133,6 +134,8 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - 每次改动以真实命令输出为准：`cargo fmt --check`、`cargo check`、`cargo test`、前端 `typecheck` / `build`、Tauri 本地验证。
 
 ## 10. 决策记录
+
+- Phase P2-C（TASK-UARE-UX-AVATAR-ONBOARDING）：新增 `ActiveConfig.setup_completed: bool` 与 `AgentMeta.avatar/avatar_version`（均 `#[serde(default)]`，旧配置与旧 `agent.toml` 原样反序列化）；`get_bootstrap_state` 返回 `setup_completed`，旧用户 `onboarding_completed == true` 或已有对话时在读取侧自动兼容并回写 `true`；新增 IPC `complete_initial_setup`（写名字并生成对应 greeting、套用人设模板、置 `setup_completed`）、`pick_and_set_agent_avatar`、`clear_agent_avatar`、`update_agent_name`、`clear_api_key`；`uare-asset` 在既有路由前先匹配 `/agent-avatar/<agent_id>`（`is_safe_id` 校验，只认固定文件名 `avatar.{png,jpg,webp}`），错误态下发 `no-store`；头像裁切缩放复用既有 `image` crate，不新增依赖；前端新增 `<AgentAvatar>` 统一首字色块/圆形图片（加载失败自动回退），`MessageStream` 改为贴底吸底滚动（阈值 64px、`ResizeObserver`、禁用平滑滚动）与「↓ 正在回复 / ↓ 回到底部」胶囊；`SOUL.md`/`onboarding.md` 不再写死称呼，默认名「小芽」只在留空或跳过时启用；未改 SQLite 表结构与依赖清单。
 
 - Phase P2-B（TASK-UARE-P2B）：会话编排（准备轮次、流式驱动、工具审批、消息与工具调用落库、后台记忆抽取）从 `apps/desktop/src-tauri/src/commands.rs` 下沉至 `crates/uare-engine/src/runner.rs`，引擎不依赖 `tauri` 也不直接读取凭据（`api_key` 由调用方注入，端到端测试脱离本机凭据管理器）；以 `ApprovalGate`（异步返回 `(approval_id, ApprovalDecision)`）与 `RunnerHooks`（`is_deleting` / `on_phase` / `on_delta` / `on_tool_started` / `on_tool_finished` / `before_persist`）反转依赖，落库前由 `PersistDecision::{Discard, Persist { increment_unread }}` 决定去留（删除竞态零写入）；`RunnerToolBridge` 完整保留会话级写入授权、`AllowAlways` 持久化 `policy.toml`、`file_audit_logs` 与 `delete_file`/`run_shell` 不可免批语义；`budget.rs` 新增 `ACTIVE_IMAGE_USER_ROUNDS = 3` 与 `recent_user_indices`，`client.rs::build_messages` 与滑窗/图片装配共用该单一事实源；`client.rs` 400 重试在 `history_cap == Some(0)` 折叠 `retry_extra` 后同步写回 `turn_extra`，避免重复发送折叠载荷；桌面壳新增 `DesktopApprovalGate` / `DesktopRunnerHooks` 薄适配与 RAII `ReservationGuard` 托管生成位；引擎新增 4 条真实临时库 + 本地 Mock LLM 的端到端集成测试；未改依赖、前端、SQLite 表结构、IPC 契约与事件 payload。
 

@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { nextTick, onUnmounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { attachmentAssetUrl, type AgentMeta, type AttachmentRecord, type ApprovalDecision, type GenerationPhase, type MemoryRevision, type PendingApproval } from "../api";
-import { avatarColor, phaseText, type Bubble } from "../composables/useChatRuntime";
+import { phaseText, type Bubble } from "../composables/useChatRuntime";
 import { renderMarkdown } from "../markdown";
+import AgentAvatar from "./AgentAvatar.vue";
 import ToolActivityBar from "./ToolActivityBar.vue";
 import ApprovalCard from "./ApprovalCard.vue";
 
@@ -23,8 +24,13 @@ const emit = defineEmits<{
 }>();
 
 const scrollRef = ref<HTMLElement | null>(null);
+const contentRef = ref<HTMLElement | null>(null);
 const stickToBottom = ref(true);
+const isStreaming = computed(() => props.phase !== null);
 const lightbox = ref<string | null>(null);
+const BOTTOM_THRESHOLD = 64;
+let lastScrollTop = 0;
+let resizeObserver: ResizeObserver | null = null;
 // 静态气泡的 Markdown 结果缓存：key -> { raw, html }
 const markdownCache = new Map<string, { raw: string; html: string }>();
 // 流式气泡的节流渲染结果
@@ -35,7 +41,14 @@ let streamRaf: number | null = null;
 function onScroll() {
   const el = scrollRef.value;
   if (!el) return;
-  stickToBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+  const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+  if (distance < BOTTOM_THRESHOLD) {
+    stickToBottom.value = true;
+  } else if (el.scrollTop < lastScrollTop) {
+    // 内容变长会把 scrollTop 往前“挤”，只有用户主动往上翻才解除吸底
+    stickToBottom.value = false;
+  }
+  lastScrollTop = el.scrollTop;
 }
 
 async function scrollToBottom(force = false) {
@@ -43,6 +56,7 @@ async function scrollToBottom(force = false) {
   await nextTick();
   if (stickToBottom.value && scrollRef.value) {
     scrollRef.value.scrollTop = scrollRef.value.scrollHeight;
+    lastScrollTop = scrollRef.value.scrollTop;
   }
 }
 
@@ -102,6 +116,7 @@ watch(
     markdownCache.clear();
     cancelStreamRender();
     syncStreamingHtml();
+    lastScrollTop = 0;
     void scrollToBottom(true);
   },
 );
@@ -138,7 +153,18 @@ watch(
   },
 );
 
+onMounted(() => {
+  if (typeof ResizeObserver === "undefined") return;
+  resizeObserver = new ResizeObserver(() => {
+    if (stickToBottom.value) scheduleScrollToBottom();
+  });
+  if (scrollRef.value) resizeObserver.observe(scrollRef.value);
+  if (contentRef.value) resizeObserver.observe(contentRef.value);
+});
+
 onUnmounted(() => {
+  resizeObserver?.disconnect();
+  resizeObserver = null;
   if (scrollRaf !== null) {
     cancelAnimationFrame(scrollRaf);
     scrollRaf = null;
@@ -187,12 +213,14 @@ defineExpose({ scrollToBottom });
 </script>
 
 <template>
+  <div class="relative flex min-h-0 min-w-0 flex-1 flex-col">
   <main
     ref="scrollRef"
-    class="min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-4 space-y-3"
+    class="min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-4"
     @scroll="onScroll"
     @click="onContentClick"
   >
+    <div ref="contentRef" class="space-y-3">
     <div
       v-for="message in messages"
       :key="message.key"
@@ -211,12 +239,7 @@ defineExpose({ scrollToBottom });
           <button type="button" class="bubble-action" @click="emit('fork', message.messageId as number)">创建分支</button>
         </div>
         <template v-if="message.role === 'assistant'">
-          <span
-            class="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-md)] text-[11px] font-semibold text-white"
-            :style="{ backgroundColor: avatarColor(agent.id) }"
-          >
-            {{ agent.name.slice(0, 1) }}
-          </span>
+          <AgentAvatar :agent="agent" size="sm" class="mt-0.5" />
           <div class="flex min-w-0 max-w-[78%] flex-col items-start gap-1">
             <ToolActivityBar v-if="message.tools && message.tools.length > 0" :tools="message.tools" />
             <div
@@ -294,6 +317,8 @@ defineExpose({ scrollToBottom });
       />
     </div>
 
+    </div>
+
     <div
       v-if="lightbox"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6"
@@ -302,4 +327,18 @@ defineExpose({ scrollToBottom });
       <img :src="lightbox" alt="图片预览" class="max-h-[86vh] max-w-[86vw] rounded-[var(--radius-lg)] object-contain" />
     </div>
   </main>
+
+  <button
+    v-if="!stickToBottom"
+    type="button"
+    class="absolute bottom-3 left-1/2 z-10 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-line bg-white/95 px-3 py-1.5 text-[12px] font-medium text-ink shadow-[0_4px_12px_rgba(16,24,40,0.12)] backdrop-blur transition-colors hover:bg-white"
+    @click="scrollToBottom(true)"
+  >
+    <span
+      v-if="isStreaming"
+      class="breathing-dot h-[6px] w-[6px] rounded-full bg-accent"
+    ></span>
+    {{ isStreaming ? "↓ 正在回复" : "↓ 回到底部" }}
+  </button>
+  </div>
 </template>

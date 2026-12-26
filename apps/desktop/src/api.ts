@@ -12,6 +12,19 @@ export function attachmentAssetUrl(attachmentId: string): string {
     : `uare-asset://localhost/${encoded}`;
 }
 
+/**
+ * 伙伴头像直连地址（`uare-asset` 的 `/agent-avatar/<agent_id>` 路由）。
+ * 带 `v=<avatar_version>` 时头像文件更新会自然破缓存。
+ */
+export function agentAvatarUrl(agentId: string, version?: number | null): string {
+  const encoded = encodeURIComponent(agentId);
+  const suffix = version ? `?v=${version}` : "";
+  const isWindows = typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+  return isWindows
+    ? `http://uare-asset.localhost/agent-avatar/${encoded}${suffix}`
+    : `uare-asset://localhost/agent-avatar/${encoded}${suffix}`;
+}
+
 export type ReasoningEffort = "none" | "low" | "medium" | "high";
 
 export interface ProviderConfig {
@@ -35,6 +48,7 @@ export interface BootstrapState {
   active_agent_id: string;
   provider: ProviderConfig;
   notifications: NotificationsConfig;
+  setup_completed: boolean;
 }
 
 export interface AgentMeta {
@@ -43,6 +57,8 @@ export interface AgentMeta {
   description: string;
   greeting: string;
   tags: string[];
+  avatar?: string | null;
+  avatar_version?: number | null;
 }
 
 export interface AgentAndPresets {
@@ -294,6 +310,17 @@ export const api = {
   applySoulTemplate: (agentId: string, templateId: string) =>
     invoke<void>("apply_soul_template", { agentId, templateId }),
   switchAgent: (agentId: string) => invoke<AgentMeta>("switch_agent", { agentId }),
+  completeInitialSetup: (agentName?: string | null, templateId?: string | null) =>
+    invoke<AgentMeta>("complete_initial_setup", {
+      agentName: agentName ?? null,
+      templateId: templateId ?? null,
+    }),
+  pickAndSetAgentAvatar: (agentId: string) =>
+    invoke<AgentMeta | null>("pick_and_set_agent_avatar", { agentId }),
+  clearAgentAvatar: (agentId: string) => invoke<AgentMeta>("clear_agent_avatar", { agentId }),
+  updateAgentName: (agentId: string, name: string) =>
+    invoke<AgentMeta>("update_agent_name", { agentId, name }),
+  clearApiKey: () => invoke<void>("clear_api_key"),
   openDataDir: () => invoke<string>("open_data_dir"),
   listConversations: () => invoke<Conversation[]>("list_conversations"),
   createConversation: (agentId?: string) =>

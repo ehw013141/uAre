@@ -4,6 +4,7 @@ import SettingsDrawer from "./SettingsDrawer.vue";
 import SidebarList from "./SidebarList.vue";
 import MessageStream from "./MessageStream.vue";
 import MessageComposer from "./MessageComposer.vue";
+import AgentAvatar from "./AgentAvatar.vue";
 import {
   api,
   errorText,
@@ -14,7 +15,7 @@ import {
   type ProviderConfig,
   type ReasoningEffort,
 } from "../api";
-import { avatarColor, phaseText, useChatRuntime } from "../composables/useChatRuntime";
+import { phaseText, useChatRuntime } from "../composables/useChatRuntime";
 import { armNotifySound } from "../utils/sound";
 
 const props = defineProps<{
@@ -26,6 +27,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   "preferences-updated": [payload: { reasoning_effort: ReasoningEffort; notifications: NotificationsConfig }];
+  "agent-updated": [agent: AgentMeta];
+  "key-cleared": [];
   toast: [text: string];
 }>();
 
@@ -77,7 +80,9 @@ function onFork(messageId: number) {
 }
 
 async function handleSend(text: string, attachmentIds: string[]): Promise<boolean> {
-  return runtime.send(text, attachmentIds);
+  const ok = await runtime.send(text, attachmentIds);
+  if (ok) void streamRef.value?.scrollToBottom(true);
+  return ok;
 }
 
 function handleStop() {
@@ -86,6 +91,16 @@ function handleStop() {
 
 function retryFromBanner() {
   void runtime.retry();
+  void streamRef.value?.scrollToBottom(true);
+}
+
+async function onAgentUpdated(meta: AgentMeta) {
+  emit("agent-updated", meta);
+  try {
+    await runtime.refreshConversations();
+  } catch (err) {
+    emit("toast", errorText(err));
+  }
 }
 
 function fixKeyFromBanner() {
@@ -203,12 +218,7 @@ onUnmounted(() => {
             class="absolute right-0 top-0.5 h-[6px] w-[6px] rounded-full bg-[#EF4444]"
           ></span>
         </button>
-        <span
-          class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-md)] text-[13px] font-semibold text-white"
-          :style="{ backgroundColor: avatarColor(currentAgent.id) }"
-        >
-          {{ currentAgent.name.slice(0, 1) }}
-        </span>
+        <AgentAvatar :agent="currentAgent" size="md" />
         <div class="min-w-0 flex-1 leading-tight">
           <p class="truncate text-[14px] font-semibold text-ink">{{ currentAgent.name }}</p>
           <p v-if="displaySubtitle" class="truncate text-[11px] leading-[14px] text-muted">
@@ -308,6 +318,8 @@ onUnmounted(() => {
       @close="drawerOpen = false"
       @switch-agent="onSwitchAgent"
       @preferences-updated="emit('preferences-updated', $event)"
+      @agent-updated="onAgentUpdated"
+      @key-cleared="emit('key-cleared')"
       @toast="emit('toast', $event)"
     />
   </div>

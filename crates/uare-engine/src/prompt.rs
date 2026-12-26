@@ -95,6 +95,13 @@ pub fn build_system_prompt(
     }
 
     let mut sections = vec![soul];
+    // 身份段固定在人格设定之后、其余内容之前（冷区），改名时始终以最新名字自称。
+    let agent_name = uare_storage::agents::read_agent(data_dir, agent_id)
+        .map(|meta| meta.name.trim().to_string())
+        .unwrap_or_default();
+    if !agent_name.is_empty() {
+        sections.push(format!("你当前的名字是：{agent_name}。"));
+    }
     let model_name = if model.trim().is_empty() {
         "未知模型"
     } else {
@@ -141,6 +148,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("agents/default")).unwrap();
         fs::write(dir.join("agents/default/SOUL.md"), "我是小芽").unwrap();
+        fs::write(
+            dir.join("agents/default/agent.toml"),
+            "id = \"default\"\nname = \"小芽\"\ndescription = \"\"\ngreeting = \"你好\"\ntags = []\n",
+        )
+        .unwrap();
         fs::write(dir.join("agents/default/MEMORY.md"), "对方喜欢简短回复").unwrap();
         fs::write(dir.join("agents/default/onboarding.md"), "第一轮问候").unwrap();
         dir
@@ -212,6 +224,23 @@ mod tests {
         assert!(prompt.contains("我是小满"));
         assert!(!prompt.contains("不该出现"));
         assert!(build(&dir, "../evil", false, 0, "gpt-4o-mini").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identity_line_follows_current_agent_name() {
+        let dir = temp_dir("identity");
+        let prompt = build(&dir, "default", true, 5, "deepseek-chat").unwrap();
+        assert!(prompt.contains("你当前的名字是：小芽。"));
+        let soul_at = prompt.find("我是小芽").unwrap();
+        let name_at = prompt.find("你当前的名字是：小芽。").unwrap();
+        let model_at = prompt.find("底层模型为：").unwrap();
+        assert!(soul_at < name_at && name_at < model_at);
+
+        uare_storage::agents::update_agent_name(&dir, "default", "阿团").unwrap();
+        let renamed = build(&dir, "default", true, 5, "deepseek-chat").unwrap();
+        assert!(renamed.contains("你当前的名字是：阿团。"));
+        assert!(!renamed.contains("你当前的名字是：小芽。"));
         let _ = fs::remove_dir_all(&dir);
     }
 

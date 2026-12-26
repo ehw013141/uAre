@@ -63,6 +63,8 @@ pub struct ActiveConfig {
     pub agent_id: String,
     #[serde(default)]
     pub onboarding_completed: bool,
+    #[serde(default)]
+    pub setup_completed: bool,
 }
 
 fn default_agent_id() -> String {
@@ -74,6 +76,7 @@ impl Default for ActiveConfig {
         Self {
             agent_id: default_agent_id(),
             onboarding_completed: false,
+            setup_completed: false,
         }
     }
 }
@@ -457,6 +460,40 @@ auto_remember = true
         assert_eq!(reloaded.ui.last_upload_dir.as_deref(), Some("D:\\pics"));
         assert_eq!(reloaded, updated);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_config_without_setup_completed_deserializes_as_incomplete() {
+        let legacy = r#"
+schema_version = 1
+
+[active]
+agent_id = "default"
+onboarding_completed = true
+
+[provider]
+preset = "deepseek"
+base_url = "https://api.deepseek.com"
+model = "deepseek-flash"
+reasoning_effort = "low"
+"#;
+        let parsed: Config = toml::from_str(legacy).unwrap();
+        assert!(!parsed.active.setup_completed);
+        assert!(parsed.active.onboarding_completed);
+
+        let dir = temp_dir("legacy-setup");
+        fs::write(config_path(&dir), legacy).unwrap();
+        let loaded = load_config(&dir).unwrap();
+        assert!(!loaded.active.setup_completed);
+        assert!(loaded.active.onboarding_completed);
+
+        let updated = crate::config::update_config(&dir, |cfg| {
+            cfg.active.setup_completed = true;
+        })
+        .unwrap();
+        assert!(updated.active.setup_completed);
+        assert!(load_config(&dir).unwrap().active.setup_completed);
         let _ = fs::remove_dir_all(&dir);
     }
 

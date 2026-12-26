@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from "vue";
+import { computed, reactive, ref, watch } from "vue";
 import {
   api,
   errorText,
@@ -13,6 +13,7 @@ import {
 } from "../api";
 import { providerPresets } from "../constants/providers";
 import MemoryDrawer from "./MemoryDrawer.vue";
+import AgentAvatar from "./AgentAvatar.vue";
 
 const props = defineProps<{
   open: boolean;
@@ -27,6 +28,8 @@ const emit = defineEmits<{
   close: [];
   "switch-agent": [agentId: string];
   "preferences-updated": [payload: { reasoning_effort: ReasoningEffort; notifications: NotificationsConfig }];
+  "agent-updated": [agent: AgentMeta];
+  "key-cleared": [];
   toast: [text: string];
 }>();
 
@@ -63,8 +66,105 @@ const soulTemplates = ref<SoulTemplate[]>([]);
 const soulText = ref("");
 const pendingTemplate = ref<SoulTemplate | null>(null);
 const applyingSoul = ref(false);
+const nameDraft = ref(props.activeName);
+const savingName = ref(false);
+const avatarBusy = ref(false);
+const clearKeyOpen = ref(false);
+const clearingKey = ref(false);
 
 const providerOptions = providerPresets;
+
+const activeAgent = computed<AgentMeta>(() => {
+  const found = props.presets.find((item) => item.id === props.activeId);
+  if (found) return found;
+  return {
+    id: props.activeId,
+    name: props.activeName,
+    description: "",
+    greeting: "",
+    tags: [],
+  };
+});
+
+watch(
+  () => [props.activeId, props.activeName],
+  () => {
+    nameDraft.value = props.activeName;
+  },
+);
+
+async function saveName() {
+  if (savingName.value) return;
+  const next = nameDraft.value.trim();
+  if (!next) {
+    emit("toast", "名字不能为空。");
+    return;
+  }
+  if (next === props.activeName) return;
+  savingName.value = true;
+  try {
+    const meta = await api.updateAgentName(props.activeId, next);
+    nameDraft.value = meta.name;
+    emit("agent-updated", meta);
+    emit("toast", `名字已改为「${meta.name}」`);
+  } catch (err) {
+    emit("toast", errorText(err));
+  } finally {
+    savingName.value = false;
+  }
+}
+
+async function uploadAvatar() {
+  if (avatarBusy.value) return;
+  avatarBusy.value = true;
+  try {
+    const meta = await api.pickAndSetAgentAvatar(props.activeId);
+    if (meta) {
+      emit("agent-updated", meta);
+      emit("toast", "头像已更新");
+    }
+  } catch (err) {
+    emit("toast", errorText(err));
+  } finally {
+    avatarBusy.value = false;
+  }
+}
+
+async function resetAvatar() {
+  if (avatarBusy.value) return;
+  avatarBusy.value = true;
+  try {
+    const meta = await api.clearAgentAvatar(props.activeId);
+    emit("agent-updated", meta);
+    emit("toast", "已恢复默认文字头像");
+  } catch (err) {
+    emit("toast", errorText(err));
+  } finally {
+    avatarBusy.value = false;
+  }
+}
+
+function askClearKey() {
+  clearKeyOpen.value = true;
+}
+
+function cancelClearKey() {
+  clearKeyOpen.value = false;
+}
+
+async function confirmClearKey() {
+  if (clearingKey.value) return;
+  clearingKey.value = true;
+  try {
+    await api.clearApiKey();
+    clearKeyOpen.value = false;
+    emit("key-cleared");
+  } catch (err) {
+    emit("toast", errorText(err));
+  } finally {
+    clearingKey.value = false;
+  }
+}
 
 async function loadPolicy() {
   if (!props.activeId) return;
@@ -417,14 +517,7 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
             "
             @click="chooseAgent(agent)"
           >
-            <span
-              class="flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-md)] text-[14px] font-semibold"
-              :class="
-                agent.id === activeId ? 'bg-accent text-white' : 'bg-canvas text-ink'
-              "
-            >
-              {{ agent.name.slice(0, 1) }}
-            </span>
+            <AgentAvatar :agent="agent" size="lg" />
             <span class="min-w-0 flex-1">
               <span class="flex items-center gap-1.5">
                 <span class="text-[13px] font-medium text-ink">{{ agent.name }}</span>
@@ -437,6 +530,66 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
               <span class="mt-0.5 block truncate text-[11px] text-muted">{{ agent.description }}</span>
             </span>
           </button>
+        </div>
+      </section>
+
+      <section>
+        <h2 class="mb-2 text-[12px] font-medium text-muted">伙伴</h2>
+        <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
+          <div class="flex items-center gap-3">
+            <button
+              type="button"
+              class="shrink-0 rounded-full outline-none disabled:opacity-60"
+              :disabled="avatarBusy"
+              title="点击上传自定义头像"
+              aria-label="上传自定义头像"
+              @click="uploadAvatar"
+            >
+              <AgentAvatar :agent="activeAgent" size="xl" clickable />
+            </button>
+            <div class="min-w-0 flex-1">
+              <p class="text-[12px] font-medium text-ink">头像</p>
+              <p class="mt-0.5 text-[11px] leading-relaxed text-muted">
+                点击头像上传一张图片，会自动裁成圆形显示。
+              </p>
+              <button
+                v-if="activeAgent.avatar"
+                type="button"
+                class="mt-1.5 text-[11px] font-medium text-accent hover:underline disabled:opacity-60"
+                :disabled="avatarBusy"
+                @click="resetAvatar"
+              >
+                恢复默认文字头像
+              </button>
+            </div>
+          </div>
+
+          <div class="mt-3 border-t border-line pt-3">
+            <label class="mb-1 block text-[11px] text-muted" for="drawer-agent-name">
+              伙伴名字
+            </label>
+            <div class="flex gap-2">
+              <input
+                id="drawer-agent-name"
+                v-model="nameDraft"
+                type="text"
+                autocomplete="off"
+                maxlength="20"
+                placeholder="给你的伙伴起个名字"
+                class="min-w-0 flex-1 rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
+                :disabled="savingName"
+                @keydown.enter.prevent="saveName"
+              />
+              <button
+                type="button"
+                class="shrink-0 rounded-[var(--radius-sm)] border border-line bg-white px-3 py-1.5 text-[12px] font-medium text-ink transition-colors hover:bg-canvas disabled:opacity-60"
+                :disabled="savingName"
+                @click="saveName"
+              >
+                保存
+              </button>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -654,6 +807,15 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
             {{ connecting ? "正在测试…" : "测试并保存" }}
           </button>
 
+          <button
+            type="button"
+            class="mt-2 flex h-8 w-full items-center justify-center rounded-[var(--radius-sm)] border border-line bg-white text-[12px] font-medium text-[#B91C1C] transition-colors hover:bg-canvas"
+            :disabled="connecting"
+            @click="askClearKey"
+          >
+            清除本地密钥
+          </button>
+
           <div class="mt-3 border-t border-line pt-3">
             <p class="mb-2 text-[11px] text-muted">思考深度</p>
             <div class="grid grid-cols-4 gap-1 rounded-[var(--radius-sm)] bg-canvas p-1">
@@ -752,6 +914,38 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
           @click="confirmGlobal"
         >
           确认开启
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <div
+    v-if="open && clearKeyOpen"
+    class="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-6"
+    @click.self="cancelClearKey"
+  >
+    <div
+      class="w-[300px] max-w-full rounded-[var(--radius-lg)] bg-white p-4 shadow-[0_12px_32px_rgba(16,24,40,0.18)]"
+    >
+      <h3 class="text-[14px] font-semibold text-ink">清除本地密钥？</h3>
+      <p class="mt-2 text-[12px] leading-relaxed text-muted">
+        清除后这台电脑不再保存访问密钥，界面会回到首次引导页，重新填写即可继续使用。
+      </p>
+      <div class="mt-4 flex justify-end gap-2">
+        <button
+          type="button"
+          class="rounded-[var(--radius-sm)] border border-line bg-white px-3 py-1.5 text-[12px] text-ink"
+          @click="cancelClearKey"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          class="rounded-[var(--radius-sm)] bg-[#B91C1C] px-3 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
+          :disabled="clearingKey"
+          @click="confirmClearKey"
+        >
+          确认清除
         </button>
       </div>
     </div>
