@@ -17,8 +17,11 @@ import { providerPresets } from "../constants/providers";
 import MemoryDrawer from "./MemoryDrawer.vue";
 import AgentAvatar from "./AgentAvatar.vue";
 
+type SettingsTab = "partner" | "capability" | "model" | "general";
+
 const props = defineProps<{
   open: boolean;
+  initialTab?: SettingsTab;
   activeId: string;
   activeName: string;
   presets: AgentMeta[];
@@ -76,6 +79,35 @@ const clearKeyOpen = ref(false);
 const clearingKey = ref(false);
 
 const providerOptions = providerPresets;
+
+const tabs: { key: SettingsTab; label: string }[] = [
+  { key: "partner", label: "伙伴" },
+  { key: "capability", label: "能力" },
+  { key: "model", label: "模型" },
+  { key: "general", label: "通用" },
+];
+const activeTab = ref<SettingsTab>("partner");
+const scrollEl = ref<HTMLElement | null>(null);
+const hasUpdateBadge = computed(
+  () =>
+    props.updateStatus.kind === "ready_to_restart" ||
+    props.updateStatus.kind === "portable_available",
+);
+
+function selectTab(tab: SettingsTab) {
+  activeTab.value = tab;
+  scrollEl.value?.scrollTo({ top: 0 });
+}
+
+watch(
+  () => props.open,
+  (open, prev) => {
+    if (open && !prev) {
+      activeTab.value = props.initialTab ?? "partner";
+      scrollEl.value?.scrollTo({ top: 0 });
+    }
+  },
+);
 
 const activeAgent = computed<AgentMeta>(() => {
   const found = props.presets.find((item) => item.id === props.activeId);
@@ -550,7 +582,7 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
   ></div>
 
   <aside
-    class="fixed top-0 right-0 bottom-0 z-40 flex w-[320px] max-w-[88%] flex-col bg-white shadow-[-8px_0_24px_rgba(16,24,40,0.08)] transition-transform duration-200 ease-out"
+    class="fixed top-0 right-0 bottom-0 z-40 flex w-[360px] max-w-[92vw] flex-col bg-white shadow-[-8px_0_24px_rgba(16,24,40,0.08)] transition-transform duration-200 ease-out"
     :class="open ? 'translate-x-0' : 'pointer-events-none translate-x-full'"
     aria-label="设置"
   >
@@ -566,323 +598,357 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
       </button>
     </div>
 
-    <div class="flex-1 space-y-6 overflow-y-auto px-4 py-4">
-      <section>
-        <h2 class="mb-2 text-[12px] font-medium text-muted">切换伙伴</h2>
-        <div class="space-y-2">
-          <button
-            v-for="agent in presets"
-            :key="agent.id"
-            type="button"
-            class="flex w-full items-center gap-3 rounded-[var(--radius-lg)] border px-3 py-2.5 text-left transition-colors"
-            :class="
-              agent.id === activeId
-                ? 'border-accent bg-canvas'
-                : 'border-line bg-white hover:bg-canvas'
-            "
-            @click="chooseAgent(agent)"
-          >
-            <AgentAvatar :agent="agent" size="lg" />
-            <span class="min-w-0 flex-1">
-              <span class="flex items-center gap-1.5">
-                <span class="text-[13px] font-medium text-ink">{{ agent.name }}</span>
-                <span
-                  v-if="agent.id === activeId"
-                  class="rounded-[var(--radius-xs)] bg-accent px-1.5 py-0.5 text-[10px] text-white"
-                  >当前</span
-                >
-              </span>
-              <span class="mt-0.5 block truncate text-[11px] text-muted">{{ agent.description }}</span>
-            </span>
-          </button>
-        </div>
-      </section>
-
-      <section>
-        <h2 class="mb-2 text-[12px] font-medium text-muted">伙伴</h2>
-        <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
-          <div class="flex items-center gap-3">
-            <button
-              type="button"
-              class="shrink-0 rounded-full outline-none disabled:opacity-60"
-              :disabled="avatarBusy"
-              title="点击上传自定义头像"
-              aria-label="上传自定义头像"
-              @click="uploadAvatar"
-            >
-              <AgentAvatar :agent="activeAgent" size="xl" clickable />
-            </button>
-            <div class="min-w-0 flex-1">
-              <p class="text-[12px] font-medium text-ink">头像</p>
-              <p class="mt-0.5 text-[11px] leading-relaxed text-muted">
-                点击头像上传一张图片，会自动裁成圆形显示。
-              </p>
-              <button
-                v-if="activeAgent.avatar"
-                type="button"
-                class="mt-1.5 text-[11px] font-medium text-accent hover:underline disabled:opacity-60"
-                :disabled="avatarBusy"
-                @click="resetAvatar"
-              >
-                恢复默认文字头像
-              </button>
-            </div>
-          </div>
-
-          <div class="mt-3 border-t border-line pt-3">
-            <label class="mb-1 block text-[11px] text-muted" for="drawer-agent-name">
-              伙伴名字
-            </label>
-            <div class="flex gap-2">
-              <input
-                id="drawer-agent-name"
-                v-model="nameDraft"
-                type="text"
-                autocomplete="off"
-                maxlength="20"
-                placeholder="给你的伙伴起个名字"
-                class="min-w-0 flex-1 rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
-                :disabled="savingName"
-                @keydown.enter.prevent="saveName"
-              />
-              <button
-                type="button"
-                class="shrink-0 rounded-[var(--radius-sm)] border border-line bg-white px-3 py-1.5 text-[12px] font-medium text-ink transition-colors hover:bg-canvas disabled:opacity-60"
-                :disabled="savingName"
-                @click="saveName"
-              >
-                保存
-              </button>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section>
-        <h2 class="mb-2 text-[12px] font-medium text-muted">人设</h2>
-        <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
-          <p class="text-[11px] leading-relaxed text-muted">
-            套用初始模板会替换「{{ activeName }}」当前的 SOUL.md 人设。
-          </p>
-          <div class="mt-2 grid grid-cols-2 gap-2">
-            <button
-              v-for="template in soulTemplates"
-              :key="template.id"
-              type="button"
-              class="rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] font-medium text-ink transition-colors hover:bg-canvas disabled:opacity-60"
-              :disabled="applyingSoul"
-              :title="template.description"
-              @click="chooseTemplate(template)"
-            >
-              {{ template.name }}
-            </button>
-          </div>
-        </div>
-      </section>
-
-      <MemoryDrawer
-        :active="open"
-        :agent-id="activeId"
-        :agent-name="activeName"
-        @toast="emit('toast', $event)"
-      />
-
-      <section>
-        <h2 class="mb-2 text-[12px] font-medium text-muted">文件权限</h2>
-        <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
-          <div class="grid grid-cols-2 gap-1 rounded-[var(--radius-sm)] bg-canvas p-1">
-            <button
-              type="button"
-              class="rounded-[var(--radius-sm)] py-1.5 text-[12px] transition-colors"
-              :class="
-                scope === 'workspace'
-                  ? 'bg-white font-medium text-ink shadow-[0_1px_2px_rgba(16,24,40,0.08)]'
-                  : 'text-muted hover:text-ink'
-              "
-              :disabled="scopeSaving || policyLoading"
-              @click="chooseScope('workspace')"
-            >
-              当前空间
-            </button>
-            <button
-              type="button"
-              class="rounded-[var(--radius-sm)] py-1.5 text-[12px] transition-colors"
-              :class="
-                scope === 'global'
-                  ? 'bg-white font-medium text-ink shadow-[0_1px_2px_rgba(16,24,40,0.08)]'
-                  : 'text-muted hover:text-ink'
-              "
-              :disabled="scopeSaving || policyLoading"
-              @click="chooseScope('global')"
-            >
-              全局可见
-            </button>
-          </div>
-          <p class="mt-2 text-[11px] leading-relaxed text-muted">
-            {{
-              scope === "workspace"
-                ? "只能动专属空间里的文件，想看别处先切到「全局可见」。"
-                : "可以读取电脑上的文件，修改或删除前仍会逐次确认。"
-            }}
-          </p>
-          <p v-if="workspacePath" class="mt-1 truncate text-[11px] text-muted" :title="workspacePath">
-            {{ workspacePath }}
-          </p>
-          <button
-            type="button"
-            class="mt-2.5 flex h-8 w-full items-center justify-center rounded-[var(--radius-sm)] border border-line bg-white text-[12px] font-medium text-ink transition-colors hover:bg-canvas"
-            :disabled="policyLoading"
-            @click="openWorkspace"
-          >
-            打开专属空间
-          </button>
-        </div>
-        <div
-          v-if="hasCustomApprovals"
-          class="mt-2 flex items-center gap-2 rounded-[var(--radius-md)] border border-line bg-canvas px-3 py-2"
+    <div class="shrink-0 border-b border-line px-4 py-2">
+      <div
+        class="grid grid-cols-4 gap-1 rounded-[var(--radius-sm)] bg-canvas p-1"
+        role="tablist"
+        aria-label="设置分类"
+      >
+        <button
+          v-for="tab in tabs"
+          :key="tab.key"
+          type="button"
+          role="tab"
+          :aria-selected="activeTab === tab.key"
+          class="relative rounded-[var(--radius-sm)] py-1.5 text-[12px] transition-colors"
+          :class="
+            activeTab === tab.key
+              ? 'bg-white font-medium text-ink shadow-[0_1px_2px_rgba(16,24,40,0.08)]'
+              : 'text-muted hover:text-ink'
+          "
+          @click="selectTab(tab.key)"
         >
-          <p class="min-w-0 flex-1 text-[11px] leading-relaxed text-muted">
-            有些操作已设为「总是允许」，不再逐次确认。
-          </p>
-          <button
-            type="button"
-            class="shrink-0 rounded-[var(--radius-sm)] border border-line bg-white px-2 py-1 text-[11px] text-ink transition-colors hover:bg-canvas disabled:opacity-60"
-            :disabled="resettingPolicy"
-            @click="resetPolicyDefaults"
-          >
-            恢复默认审批
-          </button>
-        </div>
-      </section>
+          {{ tab.label }}
+          <span
+            v-if="tab.key === 'general' && hasUpdateBadge"
+            class="absolute right-1.5 top-1.5 h-[6px] w-[6px] rounded-full bg-[#22C55E]"
+            aria-hidden="true"
+          ></span>
+        </button>
+      </div>
+    </div>
 
-      <section>
-        <h2 class="mb-2 text-[12px] font-medium text-muted">技能</h2>
-        <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
-          <p v-if="availableSkills.length === 0" class="text-[11px] leading-relaxed text-muted">
-            暂无技能，把含 SKILL.md 的文件夹（或单个 .md 文件）放进技能目录即可
-          </p>
-          <div v-else class="space-y-2">
-            <label
-              v-for="skill in availableSkills"
-              :key="skill.name"
-              class="flex cursor-pointer items-start gap-2 text-[12px] leading-relaxed"
+    <div ref="scrollEl" class="flex-1 space-y-6 overflow-y-auto px-4 py-4">
+      <template v-if="activeTab === 'partner'">
+        <section v-if="presets.length > 1">
+          <h2 class="mb-2 text-[12px] font-medium text-muted">切换伙伴</h2>
+          <div class="space-y-2">
+            <button
+              v-for="agent in presets"
+              :key="agent.id"
+              type="button"
+              class="flex w-full items-center gap-3 rounded-[var(--radius-lg)] border px-3 py-2.5 text-left transition-colors"
+              :class="
+                agent.id === activeId
+                  ? 'border-accent bg-canvas'
+                  : 'border-line bg-white hover:bg-canvas'
+              "
+              @click="chooseAgent(agent)"
             >
-              <input
-                type="checkbox"
-                class="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[#18181b]"
-                :checked="skillEnabled(skill.name)"
-                :disabled="savingSkills"
-                @change="toggleSkill(skill.name)"
-              />
+              <AgentAvatar :agent="agent" size="lg" />
               <span class="min-w-0 flex-1">
-                <span class="block font-medium text-ink">{{ skill.name }}</span>
-                <span
-                  v-if="skill.description"
-                  class="block text-[11px] text-muted skill-desc"
-                  :title="skill.description"
-                >
-                  {{ skill.description }}
+                <span class="flex items-center gap-1.5">
+                  <span class="text-[13px] font-medium text-ink">{{ agent.name }}</span>
+                  <span
+                    v-if="agent.id === activeId"
+                    class="rounded-[var(--radius-xs)] bg-accent px-1.5 py-0.5 text-[10px] text-white"
+                    >当前</span
+                  >
                 </span>
+                <span class="mt-0.5 block truncate text-[11px] text-muted">{{ agent.description }}</span>
               </span>
-            </label>
+            </button>
           </div>
-          <button
-            type="button"
-            class="mt-2.5 flex h-8 w-full items-center justify-center rounded-[var(--radius-sm)] border border-line bg-white text-[12px] font-medium text-ink transition-colors hover:bg-canvas"
-            @click="openSkillsDir"
+        </section>
+        <section>
+          <h2 class="mb-2 text-[12px] font-medium text-muted">伙伴</h2>
+          <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
+            <div class="flex items-center gap-3">
+              <button
+                type="button"
+                class="shrink-0 rounded-full outline-none disabled:opacity-60"
+                :disabled="avatarBusy"
+                title="点击上传自定义头像"
+                aria-label="上传自定义头像"
+                @click="uploadAvatar"
+              >
+                <AgentAvatar :agent="activeAgent" size="xl" clickable />
+              </button>
+              <div class="min-w-0 flex-1">
+                <p class="text-[12px] font-medium text-ink">头像</p>
+                <p class="mt-0.5 text-[11px] leading-relaxed text-muted">
+                  点击头像上传一张图片，会自动裁成圆形显示。
+                </p>
+                <button
+                  v-if="activeAgent.avatar"
+                  type="button"
+                  class="mt-1.5 text-[11px] font-medium text-accent hover:underline disabled:opacity-60"
+                  :disabled="avatarBusy"
+                  @click="resetAvatar"
+                >
+                  恢复默认文字头像
+                </button>
+              </div>
+            </div>
+
+            <div class="mt-3 border-t border-line pt-3">
+              <label class="mb-1 block text-[11px] text-muted" for="drawer-agent-name">
+                伙伴名字
+              </label>
+              <div class="flex gap-2">
+                <input
+                  id="drawer-agent-name"
+                  v-model="nameDraft"
+                  type="text"
+                  autocomplete="off"
+                  maxlength="20"
+                  placeholder="给你的伙伴起个名字"
+                  class="min-w-0 flex-1 rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
+                  :disabled="savingName"
+                  @keydown.enter.prevent="saveName"
+                />
+                <button
+                  type="button"
+                  class="shrink-0 rounded-[var(--radius-sm)] border border-line bg-white px-3 py-1.5 text-[12px] font-medium text-ink transition-colors hover:bg-canvas disabled:opacity-60"
+                  :disabled="savingName"
+                  @click="saveName"
+                >
+                  保存
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section>
+          <h2 class="mb-2 text-[12px] font-medium text-muted">人设</h2>
+          <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
+            <p class="text-[11px] leading-relaxed text-muted">
+              套用初始模板会替换「{{ activeName }}」当前的 SOUL.md 人设。
+            </p>
+            <div class="mt-2 grid grid-cols-2 gap-2">
+              <button
+                v-for="template in soulTemplates"
+                :key="template.id"
+                type="button"
+                class="rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] font-medium text-ink transition-colors hover:bg-canvas disabled:opacity-60"
+                :disabled="applyingSoul"
+                :title="template.description"
+                @click="chooseTemplate(template)"
+              >
+                {{ template.name }}
+              </button>
+            </div>
+          </div>
+        </section>
+        <MemoryDrawer
+          :active="open"
+          :agent-id="activeId"
+          :agent-name="activeName"
+          @toast="emit('toast', $event)"
+        />
+      </template>
+
+      <template v-else-if="activeTab === 'capability'">
+        <section>
+          <h2 class="mb-2 text-[12px] font-medium text-muted">文件权限</h2>
+          <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
+            <div class="grid grid-cols-2 gap-1 rounded-[var(--radius-sm)] bg-canvas p-1">
+              <button
+                type="button"
+                class="rounded-[var(--radius-sm)] py-1.5 text-[12px] transition-colors"
+                :class="
+                  scope === 'workspace'
+                    ? 'bg-white font-medium text-ink shadow-[0_1px_2px_rgba(16,24,40,0.08)]'
+                    : 'text-muted hover:text-ink'
+                "
+                :disabled="scopeSaving || policyLoading"
+                @click="chooseScope('workspace')"
+              >
+                当前空间
+              </button>
+              <button
+                type="button"
+                class="rounded-[var(--radius-sm)] py-1.5 text-[12px] transition-colors"
+                :class="
+                  scope === 'global'
+                    ? 'bg-white font-medium text-ink shadow-[0_1px_2px_rgba(16,24,40,0.08)]'
+                    : 'text-muted hover:text-ink'
+                "
+                :disabled="scopeSaving || policyLoading"
+                @click="chooseScope('global')"
+              >
+                全局可见
+              </button>
+            </div>
+            <p class="mt-2 text-[11px] leading-relaxed text-muted">
+              {{
+                scope === "workspace"
+                  ? "只能动专属空间里的文件，想看别处先切到「全局可见」。"
+                  : "可以读取电脑上的文件，修改或删除前仍会逐次确认。"
+              }}
+            </p>
+            <p v-if="workspacePath" class="mt-1 truncate text-[11px] text-muted" :title="workspacePath">
+              {{ workspacePath }}
+            </p>
+            <button
+              type="button"
+              class="mt-2.5 flex h-8 w-full items-center justify-center rounded-[var(--radius-sm)] border border-line bg-white text-[12px] font-medium text-ink transition-colors hover:bg-canvas"
+              :disabled="policyLoading"
+              @click="openWorkspace"
+            >
+              打开专属空间
+            </button>
+          </div>
+          <div
+            v-if="hasCustomApprovals"
+            class="mt-2 flex items-center gap-2 rounded-[var(--radius-md)] border border-line bg-canvas px-3 py-2"
           >
-            打开技能目录
-          </button>
-        </div>
-      </section>
+            <p class="min-w-0 flex-1 text-[11px] leading-relaxed text-muted">
+              有些操作已设为「总是允许」，不再逐次确认。
+            </p>
+            <button
+              type="button"
+              class="shrink-0 rounded-[var(--radius-sm)] border border-line bg-white px-2 py-1 text-[11px] text-ink transition-colors hover:bg-canvas disabled:opacity-60"
+              :disabled="resettingPolicy"
+              @click="resetPolicyDefaults"
+            >
+              恢复默认审批
+            </button>
+          </div>
+        </section>
+        <section>
+          <h2 class="mb-2 text-[12px] font-medium text-muted">技能</h2>
+          <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
+            <p v-if="availableSkills.length === 0" class="text-[11px] leading-relaxed text-muted">
+              暂无技能，把含 SKILL.md 的文件夹（或单个 .md 文件）放进技能目录即可
+            </p>
+            <div v-else class="space-y-2">
+              <label
+                v-for="skill in availableSkills"
+                :key="skill.name"
+                class="flex cursor-pointer items-start gap-2 text-[12px] leading-relaxed"
+              >
+                <input
+                  type="checkbox"
+                  class="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[#18181b]"
+                  :checked="skillEnabled(skill.name)"
+                  :disabled="savingSkills"
+                  @change="toggleSkill(skill.name)"
+                />
+                <span class="min-w-0 flex-1">
+                  <span class="block font-medium text-ink">{{ skill.name }}</span>
+                  <span
+                    v-if="skill.description"
+                    class="block text-[11px] text-muted skill-desc"
+                    :title="skill.description"
+                  >
+                    {{ skill.description }}
+                  </span>
+                </span>
+              </label>
+            </div>
+            <button
+              type="button"
+              class="mt-2.5 flex h-8 w-full items-center justify-center rounded-[var(--radius-sm)] border border-line bg-white text-[12px] font-medium text-ink transition-colors hover:bg-canvas"
+              @click="openSkillsDir"
+            >
+              打开技能目录
+            </button>
+          </div>
+        </section>
+      </template>
 
-      <section>
-        <h2 class="mb-2 text-[12px] font-medium text-muted">模型与思考深度</h2>
-        <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
-          <label class="mb-1 block text-[11px] text-muted" for="drawer-preset">服务商</label>
-          <select
-            id="drawer-preset"
-            v-model="presetId"
-            class="mb-2 w-full rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-accent"
-            :disabled="connecting"
-          >
-            <option v-for="item in providerOptions" :key="item.id" :value="item.id">
-              {{ item.label }}
-            </option>
-          </select>
+      <template v-else-if="activeTab === 'model'">
+        <section>
+          <h2 class="mb-2 text-[12px] font-medium text-muted">模型连接</h2>
+          <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
+            <label class="mb-1 block text-[11px] text-muted" for="drawer-preset">服务商</label>
+            <select
+              id="drawer-preset"
+              v-model="presetId"
+              class="mb-2 w-full rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-accent"
+              :disabled="connecting"
+            >
+              <option v-for="item in providerOptions" :key="item.id" :value="item.id">
+                {{ item.label }}
+              </option>
+            </select>
 
-          <label class="mb-1 block text-[11px] text-muted" for="drawer-base-url">服务地址</label>
-          <input
-            id="drawer-base-url"
-            v-model="baseUrl"
-            type="text"
-            autocomplete="off"
-            spellcheck="false"
-            placeholder="https://..."
-            class="mb-2 w-full rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
-            :disabled="connecting"
-          />
+            <label class="mb-1 block text-[11px] text-muted" for="drawer-base-url">服务地址</label>
+            <input
+              id="drawer-base-url"
+              v-model="baseUrl"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="https://..."
+              class="mb-2 w-full rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
+              :disabled="connecting"
+            />
 
-          <label class="mb-1 block text-[11px] text-muted" for="drawer-model">模型名称</label>
-          <input
-            id="drawer-model"
-            v-model="model"
-            type="text"
-            autocomplete="off"
-            spellcheck="false"
-            placeholder="例如 deepseek-flash"
-            class="mb-2 w-full rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
-            :disabled="connecting"
-          />
+            <label class="mb-1 block text-[11px] text-muted" for="drawer-model">模型名称</label>
+            <input
+              id="drawer-model"
+              v-model="model"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="例如 deepseek-flash"
+              class="mb-2 w-full rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
+              :disabled="connecting"
+            />
 
-          <label class="mb-1 block text-[11px] text-muted" for="drawer-api-key">访问密钥</label>
-          <input
-            id="drawer-api-key"
-            v-model="apiKey"
-            type="password"
-            autocomplete="off"
-            placeholder="重新连接时填写"
-            class="mb-2.5 w-full rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
-            :disabled="connecting"
-          />
+            <label class="mb-1 block text-[11px] text-muted" for="drawer-api-key">访问密钥</label>
+            <input
+              id="drawer-api-key"
+              v-model="apiKey"
+              type="password"
+              autocomplete="off"
+              placeholder="重新连接时填写"
+              class="mb-2.5 w-full rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
+              :disabled="connecting"
+            />
 
-          <p
-            v-if="connectError"
-            class="mb-2 rounded-[var(--radius-sm)] bg-[#FEF2F2] px-2.5 py-1.5 text-[11px] leading-relaxed text-[#B91C1C]"
-          >
-            {{ connectError }}
-          </p>
-          <p
-            v-if="connectOk"
-            class="mb-2 rounded-[var(--radius-sm)] bg-[#ECFDF5] px-2.5 py-1.5 text-[11px] leading-relaxed text-[#047857]"
-          >
-            {{ connectOk }}
-          </p>
+            <p
+              v-if="connectError"
+              class="mb-2 rounded-[var(--radius-sm)] bg-[#FEF2F2] px-2.5 py-1.5 text-[11px] leading-relaxed text-[#B91C1C]"
+            >
+              {{ connectError }}
+            </p>
+            <p
+              v-if="connectOk"
+              class="mb-2 rounded-[var(--radius-sm)] bg-[#ECFDF5] px-2.5 py-1.5 text-[11px] leading-relaxed text-[#047857]"
+            >
+              {{ connectOk }}
+            </p>
 
-          <button
-            type="button"
-            class="flex h-8 w-full items-center justify-center gap-1.5 rounded-[var(--radius-sm)] bg-accent text-[12px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-60"
-            :disabled="connecting"
-            @click="connectProvider"
-          >
-            <span
-              v-if="connecting"
-              class="h-3 w-3 animate-spin rounded-full border-2 border-white/40 border-t-white"
-            ></span>
-            {{ connecting ? "正在测试…" : "测试并保存" }}
-          </button>
+            <button
+              type="button"
+              class="flex h-8 w-full items-center justify-center gap-1.5 rounded-[var(--radius-sm)] bg-accent text-[12px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-60"
+              :disabled="connecting"
+              @click="connectProvider"
+            >
+              <span
+                v-if="connecting"
+                class="h-3 w-3 animate-spin rounded-full border-2 border-white/40 border-t-white"
+              ></span>
+              {{ connecting ? "正在测试…" : "测试并保存" }}
+            </button>
 
-          <button
-            type="button"
-            class="mt-2 flex h-8 w-full items-center justify-center rounded-[var(--radius-sm)] border border-line bg-white text-[12px] font-medium text-[#B91C1C] transition-colors hover:bg-canvas"
-            :disabled="connecting"
-            @click="askClearKey"
-          >
-            清除本地密钥
-          </button>
+            <button
+              type="button"
+              class="mt-2 flex h-8 w-full items-center justify-center rounded-[var(--radius-sm)] border border-line bg-white text-[12px] font-medium text-[#B91C1C] transition-colors hover:bg-canvas"
+              :disabled="connecting"
+              @click="askClearKey"
+            >
+              清除本地密钥
+            </button>
 
-          <div class="mt-3 border-t border-line pt-3">
-            <p class="mb-2 text-[11px] text-muted">思考深度</p>
+          </div>
+        </section>
+        <section>
+          <h2 class="mb-2 text-[12px] font-medium text-muted">思考深度</h2>
+          <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
             <div class="grid grid-cols-4 gap-1 rounded-[var(--radius-sm)] bg-canvas p-1">
               <button
                 v-for="item in efforts"
@@ -905,128 +971,128 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
               {{ efforts.find((e) => e.value === effort)?.hint }}
             </p>
           </div>
-        </div>
-      </section>
+        </section>
+      </template>
 
-      <section>
-        <h2 class="mb-2 text-[12px] font-medium text-muted">提醒设置</h2>
-        <div class="divide-y divide-line rounded-[var(--radius-lg)] border border-line bg-white px-3">
-          <div v-for="row in notifyRows" :key="row.key" class="flex items-center gap-3 py-2.5">
-            <div class="min-w-0 flex-1">
-              <p class="text-[13px] text-ink">{{ row.label }}</p>
-              <p class="mt-0.5 text-[11px] leading-relaxed text-muted">{{ row.hint }}</p>
+      <template v-else-if="activeTab === 'general'">
+        <section>
+          <h2 class="mb-2 text-[12px] font-medium text-muted">提醒设置</h2>
+          <div class="divide-y divide-line rounded-[var(--radius-lg)] border border-line bg-white px-3">
+            <div v-for="row in notifyRows" :key="row.key" class="flex items-center gap-3 py-2.5">
+              <div class="min-w-0 flex-1">
+                <p class="text-[13px] text-ink">{{ row.label }}</p>
+                <p class="mt-0.5 text-[11px] leading-relaxed text-muted">{{ row.hint }}</p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                :aria-checked="notify[row.key]"
+                :aria-label="row.label"
+                class="relative h-6 w-11 shrink-0 rounded-[var(--radius-sm)] transition-colors"
+                :class="notify[row.key] ? 'bg-accent' : 'bg-line'"
+                :disabled="savingNotify"
+                @click="toggleNotify(row.key)"
+              >
+                <span
+                  class="absolute top-0.5 left-0.5 h-5 w-5 rounded-[var(--radius-xs)] bg-white shadow transition-transform"
+                  :class="notify[row.key] ? 'translate-x-5' : 'translate-x-0'"
+                ></span>
+              </button>
             </div>
-            <button
-              type="button"
-              role="switch"
-              :aria-checked="notify[row.key]"
-              :aria-label="row.label"
-              class="relative h-6 w-11 shrink-0 rounded-[var(--radius-sm)] transition-colors"
-              :class="notify[row.key] ? 'bg-accent' : 'bg-line'"
-              :disabled="savingNotify"
-              @click="toggleNotify(row.key)"
-            >
-              <span
-                class="absolute top-0.5 left-0.5 h-5 w-5 rounded-[var(--radius-xs)] bg-white shadow transition-transform"
-                :class="notify[row.key] ? 'translate-x-5' : 'translate-x-0'"
-              ></span>
-            </button>
           </div>
-        </div>
-      </section>
-
-      <section>
-        <h2 class="mb-2 text-[12px] font-medium text-muted">本地数据</h2>
-        <button
-          type="button"
-          class="flex h-9 w-full items-center justify-center rounded-[var(--radius-sm)] border border-line bg-white text-[12px] font-medium text-ink transition-colors hover:bg-canvas"
-          @click="openDataDir"
-        >
-          打开数据文件夹
-        </button>
-      </section>
-
-      <section>
-        <h2 class="mb-2 text-[12px] font-medium text-muted">版本</h2>
-        <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-[12px] font-medium text-ink">
-              当前版本{{ currentVersion ? ` v${currentVersion}` : "" }}
-            </span>
-            <button
-              type="button"
-              class="shrink-0 rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1 text-[11px] font-medium text-ink transition-colors hover:bg-canvas disabled:opacity-40"
-              :disabled="updateBusy"
-              @click="checkUpdate"
-            >
-              {{ updateChecking ? "检查中…" : "检查更新" }}
-            </button>
-          </div>
-
-          <p
-            v-if="updateStatus.kind === 'downloading'"
-            class="mt-2 text-[11px] leading-relaxed text-muted"
+        </section>
+        <section>
+          <h2 class="mb-2 text-[12px] font-medium text-muted">本地数据</h2>
+          <button
+            type="button"
+            class="flex h-9 w-full items-center justify-center rounded-[var(--radius-sm)] border border-line bg-white text-[12px] font-medium text-ink transition-colors hover:bg-canvas"
+            @click="openDataDir"
           >
-            正在后台下载新版本 v{{ updateStatus.version }}…
-          </p>
+            打开数据文件夹
+          </button>
+        </section>
+        <section>
+          <h2 class="mb-2 text-[12px] font-medium text-muted">版本</h2>
+          <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[12px] font-medium text-ink">
+                当前版本{{ currentVersion ? ` v${currentVersion}` : "" }}
+              </span>
+              <button
+                type="button"
+                class="shrink-0 rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1 text-[11px] font-medium text-ink transition-colors hover:bg-canvas disabled:opacity-40"
+                :disabled="updateBusy"
+                @click="checkUpdate"
+              >
+                {{ updateChecking ? "检查中…" : "检查更新" }}
+              </button>
+            </div>
 
-          <div
-            v-else-if="updateStatus.kind === 'ready_to_restart'"
-            class="mt-2 rounded-[var(--radius-sm)] bg-canvas p-2.5"
-          >
-            <p class="text-[12px] font-medium text-ink">
-              新版本 v{{ updateStatus.version }} 已就绪
-            </p>
             <p
-              v-if="updateStatus.notes"
-              class="mt-1 max-h-16 overflow-y-auto whitespace-pre-wrap text-[11px] leading-relaxed text-muted"
+              v-if="updateStatus.kind === 'downloading'"
+              class="mt-2 text-[11px] leading-relaxed text-muted"
             >
-              {{ updateStatus.notes }}
+              正在后台下载新版本 v{{ updateStatus.version }}…
             </p>
-            <button
-              type="button"
-              class="mt-2 h-8 w-full rounded-[var(--radius-sm)] bg-accent text-[12px] font-medium text-white disabled:opacity-40"
-              :disabled="installingUpdate"
-              @click="restartAndUpdate"
+
+            <div
+              v-else-if="updateStatus.kind === 'ready_to_restart'"
+              class="mt-2 rounded-[var(--radius-sm)] bg-canvas p-2.5"
             >
-              {{ installingUpdate ? "正在重启…" : "重启并更新" }}
-            </button>
+              <p class="text-[12px] font-medium text-ink">
+                新版本 v{{ updateStatus.version }} 已就绪
+              </p>
+              <p
+                v-if="updateStatus.notes"
+                class="mt-1 max-h-16 overflow-y-auto whitespace-pre-wrap text-[11px] leading-relaxed text-muted"
+              >
+                {{ updateStatus.notes }}
+              </p>
+              <button
+                type="button"
+                class="mt-2 h-8 w-full rounded-[var(--radius-sm)] bg-accent text-[12px] font-medium text-white disabled:opacity-40"
+                :disabled="installingUpdate"
+                @click="restartAndUpdate"
+              >
+                {{ installingUpdate ? "正在重启…" : "重启并更新" }}
+              </button>
+            </div>
+
+            <div
+              v-else-if="updateStatus.kind === 'portable_available'"
+              class="mt-2 rounded-[var(--radius-sm)] bg-canvas p-2.5"
+            >
+              <p class="text-[12px] font-medium text-ink">
+                发现新版本 v{{ updateStatus.version }}（便携版）
+              </p>
+              <p class="mt-1 text-[11px] leading-relaxed text-muted">
+                便携版需要手动替换：打开下载页拿到新版本文件即可。
+              </p>
+              <button
+                type="button"
+                class="mt-2 h-8 w-full rounded-[var(--radius-sm)] border border-line bg-white text-[12px] font-medium text-ink transition-colors hover:bg-canvas"
+                @click="openRelease(updateStatus.release_url)"
+              >
+                打开下载页
+              </button>
+            </div>
+
+            <p
+              v-else-if="updateStatus.kind === 'up_to_date'"
+              class="mt-2 text-[11px] leading-relaxed text-muted"
+            >
+              已是最新版本。
+            </p>
+
+            <p
+              v-else-if="updateStatus.kind === 'failed'"
+              class="mt-2 text-[11px] leading-relaxed text-[#B91C1C]"
+            >
+              {{ updateStatus.message }}
+            </p>
           </div>
-
-          <div
-            v-else-if="updateStatus.kind === 'portable_available'"
-            class="mt-2 rounded-[var(--radius-sm)] bg-canvas p-2.5"
-          >
-            <p class="text-[12px] font-medium text-ink">
-              发现新版本 v{{ updateStatus.version }}（便携版）
-            </p>
-            <p class="mt-1 text-[11px] leading-relaxed text-muted">
-              便携版需要手动替换：打开下载页拿到新版本文件即可。
-            </p>
-            <button
-              type="button"
-              class="mt-2 h-8 w-full rounded-[var(--radius-sm)] border border-line bg-white text-[12px] font-medium text-ink transition-colors hover:bg-canvas"
-              @click="openRelease(updateStatus.release_url)"
-            >
-              打开下载页
-            </button>
-          </div>
-
-          <p
-            v-else-if="updateStatus.kind === 'up_to_date'"
-            class="mt-2 text-[11px] leading-relaxed text-muted"
-          >
-            已是最新版本。
-          </p>
-
-          <p
-            v-else-if="updateStatus.kind === 'failed'"
-            class="mt-2 text-[11px] leading-relaxed text-[#B91C1C]"
-          >
-            {{ updateStatus.message }}
-          </p>
-        </div>
-      </section>
+        </section>
+      </template>
     </div>
   </aside>
 

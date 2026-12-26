@@ -54,6 +54,7 @@ const {
 } = runtime;
 
 const drawerOpen = ref(false);
+const drawerInitialTab = ref<"partner" | "capability" | "model" | "general">("partner");
 const sidebarCollapsed = ref(false);
 const updateStatus = ref<UpdateStatus>({ kind: "idle" });
 let unlistenUpdateStatus: (() => void) | null = null;
@@ -112,14 +113,19 @@ async function onAgentUpdated(meta: AgentMeta) {
   }
 }
 
+function openSettings(tab: "partner" | "capability" | "model" | "general" = "partner") {
+  drawerInitialTab.value = tab;
+  drawerOpen.value = true;
+}
+
 function fixKeyFromBanner() {
   runtime.clearFailure(activeId.value);
-  drawerOpen.value = true;
+  openSettings("model");
 }
 
 function openProviderFromBanner() {
   runtime.clearFailure(activeId.value);
-  drawerOpen.value = true;
+  openSettings("model");
 }
 
 function onUndoRevision(revision: MemoryRevision) {
@@ -253,7 +259,7 @@ onUnmounted(() => {
           type="button"
           class="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-sm)] text-[20px] leading-none text-muted transition-colors hover:bg-white hover:text-ink"
           aria-label="更多设置"
-          @click="drawerOpen = true"
+          @click="openSettings('partner')"
         >
           ⋯
           <span
@@ -339,6 +345,7 @@ onUnmounted(() => {
 
     <SettingsDrawer
       :open="drawerOpen"
+      :initial-tab="drawerInitialTab"
       :active-id="currentAgent.id"
       :active-name="currentAgent.name"
       :presets="presets"

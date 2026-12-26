@@ -887,20 +887,27 @@ pub fn open_release_page(url: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn set_sidebar_collapsed(window: WebviewWindow, collapsed: bool) -> Result<(), String> {
-    let target = if collapsed { 420.0 } else { 630.0 };
+    const SIDEBAR_WIDTH: f64 = 210.0;
     let scale = window.scale_factor().unwrap_or(1.0);
-    let current_height = window
-        .inner_size()
-        .map(|size| size.height as f64 / scale)
-        .unwrap_or(640.0);
-    let height = if current_height.is_finite() {
-        current_height.max(520.0)
-    } else {
-        640.0
+    let current = window.inner_size().ok().and_then(|size| {
+        let width = size.width as f64 / scale;
+        let height = size.height as f64 / scale;
+        (width.is_finite() && height.is_finite()).then_some((width, height))
+    });
+    let target_width = match (collapsed, current) {
+        (true, Some((width, _))) => (width - SIDEBAR_WIDTH).max(380.0),
+        (true, None) => 540.0,
+        (false, Some((width, _))) => (width + SIDEBAR_WIDTH).max(590.0),
+        (false, None) => 750.0,
+    };
+    let height = match current {
+        Some((_, height)) => height.max(520.0),
+        None => 760.0,
     };
     window
         .set_size(tauri::Size::Logical(tauri::LogicalSize::new(
-            target, height,
+            target_width,
+            height,
         )))
         .map_err(|_| "调整窗口大小失败，请稍后再试。".to_string())?;
     Ok(())

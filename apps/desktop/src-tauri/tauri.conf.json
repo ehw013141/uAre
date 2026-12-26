@@ -13,8 +13,8 @@
     "windows": [
       {
         "title": "uAre",
-        "width": 630,
-        "height": 640,
+        "width": 750,
+        "height": 760,
         "minWidth": 380,
         "minHeight": 520,
         "resizable": true,
