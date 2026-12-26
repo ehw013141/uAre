@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from "vue";
+import { getVersion } from "@tauri-apps/api/app";
 import {
   api,
   errorText,
@@ -10,6 +11,7 @@ import {
   type ReasoningEffort,
   type SkillMeta,
   type SoulTemplate,
+  type UpdateStatus,
 } from "../api";
 import { providerPresets } from "../constants/providers";
 import MemoryDrawer from "./MemoryDrawer.vue";
@@ -22,6 +24,7 @@ const props = defineProps<{
   presets: AgentMeta[];
   provider: ProviderConfig;
   notifications: NotificationsConfig;
+  updateStatus: UpdateStatus;
 }>();
 
 const emit = defineEmits<{
@@ -471,9 +474,71 @@ async function openDataDir() {
   }
 }
 
+const currentVersion = ref("");
+const checkingUpdate = ref(false);
+const installingUpdate = ref(false);
+
+async function loadVersion() {
+  if (currentVersion.value) return;
+  try {
+    currentVersion.value = await getVersion();
+  } catch {
+    // 读不到版本号时只显示「当前版本」文字，不影响检查更新。
+  }
+}
+
+watch(
+  () => props.open,
+  (open) => {
+    if (open) void loadVersion();
+  },
+  { immediate: true },
+);
+
+const updateChecking = computed(
+  () => checkingUpdate.value || props.updateStatus.kind === "checking",
+);
+const updateBusy = computed(
+  () =>
+    updateChecking.value ||
+    props.updateStatus.kind === "downloading" ||
+    props.updateStatus.kind === "ready_to_restart",
+);
+
+async function checkUpdate() {
+  if (checkingUpdate.value) return;
+  checkingUpdate.value = true;
+  try {
+    await api.checkForUpdate();
+  } catch (err) {
+    emit("toast", errorText(err));
+  } finally {
+    checkingUpdate.value = false;
+  }
+}
+
+async function restartAndUpdate() {
+  if (installingUpdate.value) return;
+  installingUpdate.value = true;
+  try {
+    await api.installReadyUpdate();
+  } catch (err) {
+    emit("toast", errorText(err));
+    installingUpdate.value = false;
+  }
+}
+
+async function openRelease(url: string) {
+  try {
+    await api.openReleasePage(url);
+  } catch (err) {
+    emit("toast", errorText(err));
+  }
+}
+
 const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string }[] = [
   { key: "sound_enabled", label: "提示音", hint: "收到回复时播放提示音" },
-  { key: "flash_enabled", label: "闪烁提醒", hint: "任务栏图标闪一闪" },
+  { key: "flash_enabled", label: "闪烁提醒", hint: "任务栏或托盘图标闪一闪" },
 ];
 </script>
 
@@ -879,6 +944,88 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
         >
           打开数据文件夹
         </button>
+      </section>
+
+      <section>
+        <h2 class="mb-2 text-[12px] font-medium text-muted">版本</h2>
+        <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[12px] font-medium text-ink">
+              当前版本{{ currentVersion ? ` v${currentVersion}` : "" }}
+            </span>
+            <button
+              type="button"
+              class="shrink-0 rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1 text-[11px] font-medium text-ink transition-colors hover:bg-canvas disabled:opacity-40"
+              :disabled="updateBusy"
+              @click="checkUpdate"
+            >
+              {{ updateChecking ? "检查中…" : "检查更新" }}
+            </button>
+          </div>
+
+          <p
+            v-if="updateStatus.kind === 'downloading'"
+            class="mt-2 text-[11px] leading-relaxed text-muted"
+          >
+            正在后台下载新版本 v{{ updateStatus.version }}…
+          </p>
+
+          <div
+            v-else-if="updateStatus.kind === 'ready_to_restart'"
+            class="mt-2 rounded-[var(--radius-sm)] bg-canvas p-2.5"
+          >
+            <p class="text-[12px] font-medium text-ink">
+              新版本 v{{ updateStatus.version }} 已就绪
+            </p>
+            <p
+              v-if="updateStatus.notes"
+              class="mt-1 max-h-16 overflow-y-auto whitespace-pre-wrap text-[11px] leading-relaxed text-muted"
+            >
+              {{ updateStatus.notes }}
+            </p>
+            <button
+              type="button"
+              class="mt-2 h-8 w-full rounded-[var(--radius-sm)] bg-accent text-[12px] font-medium text-white disabled:opacity-40"
+              :disabled="installingUpdate"
+              @click="restartAndUpdate"
+            >
+              {{ installingUpdate ? "正在重启…" : "重启并更新" }}
+            </button>
+          </div>
+
+          <div
+            v-else-if="updateStatus.kind === 'portable_available'"
+            class="mt-2 rounded-[var(--radius-sm)] bg-canvas p-2.5"
+          >
+            <p class="text-[12px] font-medium text-ink">
+              发现新版本 v{{ updateStatus.version }}（便携版）
+            </p>
+            <p class="mt-1 text-[11px] leading-relaxed text-muted">
+              便携版需要手动替换：打开下载页拿到新版本文件即可。
+            </p>
+            <button
+              type="button"
+              class="mt-2 h-8 w-full rounded-[var(--radius-sm)] border border-line bg-white text-[12px] font-medium text-ink transition-colors hover:bg-canvas"
+              @click="openRelease(updateStatus.release_url)"
+            >
+              打开下载页
+            </button>
+          </div>
+
+          <p
+            v-else-if="updateStatus.kind === 'up_to_date'"
+            class="mt-2 text-[11px] leading-relaxed text-muted"
+          >
+            已是最新版本。
+          </p>
+
+          <p
+            v-else-if="updateStatus.kind === 'failed'"
+            class="mt-2 text-[11px] leading-relaxed text-[#B91C1C]"
+          >
+            {{ updateStatus.message }}
+          </p>
+        </div>
       </section>
     </div>
   </aside>

@@ -38,11 +38,12 @@ use uare_storage::{
 };
 
 use crate::runtime::{
-    await_approval, now_ms, ApprovalRegistry, CompletionNotice, GenerationPhase,
+    await_approval, now_ms, ApprovalRegistry, BackgroundAlert, CompletionNotice, GenerationPhase,
     GenerationRegistry, PendingApprovalView, ReserveError, RuntimeSnapshot, StreamEvent, ToolEvent,
     UiPresenceState, APPROVAL_TIMEOUT,
 };
 use crate::tray;
+use crate::updater::{self, UpdateManager, UpdateStatus};
 
 const STREAM_EVENT: &str = "uare://stream";
 const UNREAD_CLEARED_EVENT: &str = "uare://unread_cleared";
@@ -545,11 +546,19 @@ pub async fn test_and_save_provider(input: ProviderInput) -> Result<ProviderConf
 
 #[tauri::command]
 pub fn update_preferences(
+    app: AppHandle,
+    state: State<'_, crate::AppState>,
     reasoning_effort: ReasoningEffort,
     notifications: NotificationsConfig,
 ) -> Result<Config, String> {
     let paths = AppPaths::resolve();
-    storage_update_preferences(&paths.data_dir, reasoning_effort, notifications).map_err(msg)
+    let saved = storage_update_preferences(&paths.data_dir, reasoning_effort, notifications)
+        .map_err(msg)?;
+    if !saved.notifications.flash_enabled {
+        let total_unread = state.db.total_unread_count().unwrap_or(0);
+        tray::stop_tray_flash(&app, total_unread);
+    }
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -851,6 +860,29 @@ pub fn get_runtime_snapshots(state: State<'_, crate::AppState>) -> Vec<RuntimeSn
 pub fn hide_to_tray(app: AppHandle) -> Result<(), String> {
     tray::hide_main_window(&app);
     Ok(())
+}
+
+#[tauri::command]
+pub fn get_update_status(manager: State<'_, UpdateManager>) -> UpdateStatus {
+    manager.status()
+}
+
+#[tauri::command]
+pub async fn check_for_update(app: AppHandle) -> UpdateStatus {
+    updater::check_for_update(&app, false).await
+}
+
+#[tauri::command]
+pub async fn install_ready_update(
+    app: AppHandle,
+    state: State<'_, crate::AppState>,
+) -> Result<(), String> {
+    updater::install_ready_update(&app, &state).await
+}
+
+#[tauri::command]
+pub fn open_release_page(url: String) -> Result<(), String> {
+    updater::open_release_page(&url)
 }
 
 #[tauri::command]
@@ -1298,10 +1330,25 @@ fn emit_completion_notice(
     notice: CompletionNotice,
 ) {
     tray::refresh_tray(app, total_unread);
-    if notice.flash {
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+    let presence = app
+        .try_state::<crate::AppState>()
+        .map(|state| {
+            state
+                .presence
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone()
+        })
+        .unwrap_or_default();
+    match presence.background_alert(notice.flash) {
+        BackgroundAlert::None => {}
+        BackgroundAlert::Taskbar => {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ =
+                    window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+            }
         }
+        BackgroundAlert::Tray => tray::start_tray_flash(app),
     }
     if notice.sound {
         let _ = app.emit(

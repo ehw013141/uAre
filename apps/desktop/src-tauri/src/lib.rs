@@ -1,6 +1,7 @@
 mod commands;
 mod runtime;
 mod tray;
+mod updater;
 
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -69,6 +70,7 @@ fn asset_bytes(app: &tauri::AppHandle, path: &str) -> Result<(String, Vec<u8>), 
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
@@ -101,6 +103,8 @@ pub fn run() {
             });
             tray::setup_tray(app.handle())?;
             tray::refresh_tray(app.handle(), total_unread);
+            app.manage(updater::UpdateManager::new());
+            updater::spawn_initial_check(app.handle().clone());
             let _ = app
                 .handle()
                 .global_shortcut()
@@ -124,6 +128,8 @@ pub fn run() {
                             presence.window_visible = window.is_visible().unwrap_or(true);
                         }
                         let _ = commands::clear_viewing_on_focus(app);
+                        let total_unread = state.db.total_unread_count().unwrap_or(0);
+                        tray::stop_tray_flash(app, total_unread);
                     } else {
                         let mut presence =
                             state.presence.lock().unwrap_or_else(|err| err.into_inner());
@@ -210,7 +216,11 @@ pub fn run() {
             commands::list_available_skills,
             commands::set_agent_skills,
             commands::open_skills_dir,
-            commands::open_agent_workspace
+            commands::open_agent_workspace,
+            commands::get_update_status,
+            commands::check_for_update,
+            commands::install_ready_update,
+            commands::open_release_page
         ])
         .run(tauri::generate_context!())
         .expect("failed to launch uAre");

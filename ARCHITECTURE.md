@@ -48,7 +48,7 @@ apps/desktop             Tauri 2 + Vue 3 + TypeScript + Tailwind CSS
   src/                   两步式首次引导卡片（连接模型 → 起名字/头像/人设）/ 极简单窗聊天（ChatShell 编排 + SidebarList + MessageStream + ToolActivityBar + ApprovalCard + SettingsDrawer + MemoryDrawer + AgentAvatar）
   src/composables/       useChatRuntime（全局流事件路由、未读与代次门禁）
   src/utils/             sound（Web Audio 轻提示音）
-  src-tauri/             lib.rs 启动、挂载与 `uare-asset` 只读协议（`/agent-avatar/<agent_id>` 读取伙伴头像；其余按附件 id 仅放行登记为图片的附件；返回 Content-Type，成功 `private, max-age=31536000, immutable`、错误态 `no-store`）/ runtime.rs 并发任务表、可见性状态机、审批登记与进程内附件暂存队列 / tray.rs 托盘、热键、闪烁 / commands.rs 纯 IPC 转发与桌面壳（`DesktopApprovalGate` + `DesktopRunnerHooks` + `ReservationGuard`，只负责事件发射、审批交互与注入凭据）
+  src-tauri/             lib.rs 启动、挂载与 `uare-asset` 只读协议（`/agent-avatar/<agent_id>` 读取伙伴头像；其余按附件 id 仅放行登记为图片的附件；返回 Content-Type，成功 `private, max-age=31536000, immutable`、错误态 `no-store`）/ runtime.rs 并发任务表、可见性状态机、审批登记与进程内附件暂存队列 / tray.rs 托盘、热键、静止红点与 550ms 双态闪动（三态图标 `OnceLock` 预缓存、单例 `CancellationToken` 闪动器）/ updater.rs 全收口 Rust 侧的静默更新（5 秒后台检查、便携版降级打开下载页、安装版后台下载 + Ed25519 验签、`uare://update_status` 事件）/ commands.rs 纯 IPC 转发与桌面壳（`DesktopApprovalGate` + `DesktopRunnerHooks` + `ReservationGuard`，只负责事件发射、审批交互与注入凭据）
 crates/uare-storage      纯同步本地存储层（无网络与异步运行时依赖）
   paths.rs               %APPDATA%\uAre 与 portable.flag 双模式
   bootstrap.rs           rust-embed 首次启动幂等展开（缺失才补齐）
@@ -125,6 +125,7 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - **Phase P2-A（TASK-UARE-P2A）**：`uare-storage` 彻底剥离 `reqwest`/`tokio` 回归纯同步层，探针迁入 `uare-engine/src/provider.rs`；附件暂存迁入进程内存，新附件按 SHA-256 落 `data/attachments/blobs/{sha256}.{ext}` 去重（分叉零拷贝复用、删会话按引用计数清理、兼容旧版 `{conversation_id}/` 路径）；Tauri 注册 `uare-asset` 只读协议替代前端 Base64 预览；`file_audit_logs` 加 500 条滚动上限并移除审批前跨伙伴 24 小时查询；全仓 ASCII 安全 ID 校验收敛为 `uare_storage::is_safe_id`。
 - **Phase P2-B（TASK-UARE-P2B）**：会话编排下沉 `uare-engine::runner`（零 Tauri 依赖，`api_key` 由调用方注入），`commands.rs` 瘦身为纯 IPC 转发与桌面适配壳；最近 3 轮用户图片收敛为 `ACTIVE_IMAGE_USER_ROUNDS` 单一事实源；`client.rs` 400 重试折叠载荷同步写回收口；补齐脱离 Tauri 的引擎端到端集成测试。
 - **Phase P2-C（TASK-UARE-UX-AVATAR-ONBOARDING）**：`config.toml` `[active]` 增量追加 `setup_completed`；`agent.toml` 增量追加可选 `avatar`（仅文件名）并由读取时 mtime 填充 `avatar_version`；`uare-asset` 新增 `/agent-avatar/<agent_id>` 只读路由；伙伴头像上传（`image` crate 中心方裁 256×256，含透明通道存 PNG，其余 85% JPEG，原子落盘并清理旧扩展名）、清除与改名 IPC；`prompt.rs` 身份段注入当前名字；模板 `SOUL.md`/`onboarding.md` 去除「小芽」硬编码，默认名仅在引导留空或跳过时启用；首次引导改两步式（连接模型 → 起名字/头像/人设）并支持清除本地密钥回到引导；任务栏/输入区改 WeChat 风格贴底滚动与「回到底部」悬浮胶囊。零新依赖、零 DB Schema 变更、无自动更新。
+- **Phase P2-D（TASK-UARE-UPDATER-TRAY）**：接入官方 `tauri-plugin-updater`，更新流程全收口 Rust 侧（`updater.rs`：启动 5 秒后后台静默检查、便携版发现新版只进 `PortableAvailable` 并打开下载页、安装版自动后台下载 + Ed25519 验签后进 `ReadyToRestart`、`uare://update_status` 事件与 4 个极简 IPC）；签名发布分离：`tauri.conf.json` 保持 `createUpdaterArtifacts = false`（本地无私钥可编译），CI 用 `tauri.release.conf.json` 叠加开启并注入 `TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)`；托盘图标新增 `unread ↔ 全透明` 双态 550ms 闪动（单例 `CancellationToken`，5 处严格停闪），窗口仍可见但失焦继续闪任务栏、藏入托盘改为闪托盘图标；前端只在 `⋯` 亮绿点、设置页底部加版本区，无催更弹窗。
 - **v0.2+**：记忆、技能、卡片等扩展，均须先过本宪法红线审查。
 
 ## 9. 变更纪律
@@ -134,6 +135,8 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - 每次改动以真实命令输出为准：`cargo fmt --check`、`cargo check`、`cargo test`、前端 `typecheck` / `build`、Tauri 本地验证。
 
 ## 10. 决策记录
+
+- Phase P2-D（TASK-UARE-UPDATER-TRAY）：更新只用官方 `tauri-plugin-updater`（唯一新增 Rust 依赖，零前端新依赖、不引入 `tauri-plugin-process`），`plugins.updater` 写入已核验公钥、`windows.installMode = "passive"` 与 GitHub Release 官方源 `releases/latest/download/latest.json`；`bundle.createUpdaterArtifacts` 在 `tauri.conf.json` 保持 `false`，CI 追加 `--config src-tauri/tauri.release.conf.json` 才开启签名产物并透传 `TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)`，本地构建无需私钥；`UpdateManager` 托管 `UpdateStatus`（`kind` 标签序列化），`Checking`/`Downloading` 期间重复触发直接返回当前状态，已下载包仅存进程内存；`install_ready_update` 先 `cancel_all` + `deny_all` 再 `install` 并 `restart`；`open_release_page` 白名单仅放行 `https://github.com/ehw013141/uAre/releases` 前缀；`AppPaths::resolve().is_portable` 为真时只进 `PortableAvailable`，绝不下载安装器；静默检查失败保持 `Idle`，手动失败映射大白话；托盘三态图标 `OnceLock` 预缓存（原图 / 红点图 / 全透明帧），闪动器全局单例 `CancellationToken` 550ms 切换，幂等启动，`show_main_window`、主窗 `Focused(true)`、未读归零、关闭闪烁提醒、退出应用 5 处停闪并恢复静态图标；`emit_completion_notice` 改为按 `UiPresenceState::background_alert` 分流（可见但失焦闪任务栏，藏托盘闪托盘图标）；未改版本号（仍 0.1.2）、未改 DB Schema、未改 `capabilities/default.json`、未触碰任何私钥文件。
 
 - Phase P2-C（TASK-UARE-UX-AVATAR-ONBOARDING）：新增 `ActiveConfig.setup_completed: bool` 与 `AgentMeta.avatar/avatar_version`（均 `#[serde(default)]`，旧配置与旧 `agent.toml` 原样反序列化）；`get_bootstrap_state` 返回 `setup_completed`，旧用户 `onboarding_completed == true` 或已有对话时在读取侧自动兼容并回写 `true`；新增 IPC `complete_initial_setup`（写名字并生成对应 greeting、套用人设模板、置 `setup_completed`）、`pick_and_set_agent_avatar`、`clear_agent_avatar`、`update_agent_name`、`clear_api_key`；`uare-asset` 在既有路由前先匹配 `/agent-avatar/<agent_id>`（`is_safe_id` 校验，只认固定文件名 `avatar.{png,jpg,webp}`），错误态下发 `no-store`；头像裁切缩放复用既有 `image` crate，不新增依赖；前端新增 `<AgentAvatar>` 统一首字色块/圆形图片（加载失败自动回退），`MessageStream` 改为贴底吸底滚动（阈值 64px、`ResizeObserver`、禁用平滑滚动）与「↓ 正在回复 / ↓ 回到底部」胶囊；`SOUL.md`/`onboarding.md` 不再写死称呼，默认名「小芽」只在留空或跳过时启用；未改 SQLite 表结构与依赖清单。
 

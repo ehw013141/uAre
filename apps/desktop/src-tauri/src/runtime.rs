@@ -271,6 +271,27 @@ impl UiPresenceState {
     }
 }
 
+/// 后台提醒的分流结果：窗口可见时闪任务栏，藏进托盘时闪托盘图标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundAlert {
+    None,
+    Taskbar,
+    Tray,
+}
+
+impl UiPresenceState {
+    pub fn background_alert(&self, flash_enabled: bool) -> BackgroundAlert {
+        if !flash_enabled || (self.window_visible && self.window_focused) {
+            return BackgroundAlert::None;
+        }
+        if self.window_visible {
+            BackgroundAlert::Taskbar
+        } else {
+            BackgroundAlert::Tray
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamEventKind {
@@ -660,6 +681,19 @@ impl ApprovalRegistry {
         count
     }
 
+    pub fn deny_all(&self) -> usize {
+        let mut pending = self.lock();
+        let ids: Vec<String> = pending.keys().cloned().collect();
+        let mut count = 0;
+        for id in ids {
+            if let Some(entry) = pending.remove(&id) {
+                let _ = entry.sender.send(ApprovalDecision::Deny);
+                count += 1;
+            }
+        }
+        count
+    }
+
     pub fn pending(&self) -> Vec<PendingApprovalView> {
         let mut out: Vec<PendingApprovalView> =
             self.lock().values().map(|item| item.view.clone()).collect();
@@ -1009,5 +1043,44 @@ mod tests {
             uare_storage::policy::ToolPolicyAction::Ask
         );
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn background_alert_routes_taskbar_tray_and_quiet_cases() {
+        let hidden = UiPresenceState {
+            viewing_conversation_id: None,
+            window_focused: false,
+            window_visible: false,
+        };
+        let unfocused = UiPresenceState {
+            viewing_conversation_id: None,
+            window_focused: false,
+            window_visible: true,
+        };
+        let focused = UiPresenceState {
+            viewing_conversation_id: None,
+            window_focused: true,
+            window_visible: true,
+        };
+
+        assert_eq!(hidden.background_alert(true), BackgroundAlert::Tray);
+        assert_eq!(unfocused.background_alert(true), BackgroundAlert::Taskbar);
+        assert_eq!(focused.background_alert(true), BackgroundAlert::None);
+        assert_eq!(hidden.background_alert(false), BackgroundAlert::None);
+        assert_eq!(unfocused.background_alert(false), BackgroundAlert::None);
+    }
+
+    #[test]
+    fn deny_all_denies_every_pending_approval() {
+        let registry = ApprovalRegistry::new();
+        let (first, first_rx) = registry.register("conv-a", 1, "write_file", "D:/a", None, None);
+        let (second, second_rx) = registry.register("conv-b", 2, "delete_file", "D:/b", None, None);
+        assert_eq!(registry.deny_all(), 2);
+        assert!(registry.pending().is_empty());
+        assert_eq!(first_rx.blocking_recv().ok(), Some(ApprovalDecision::Deny));
+        assert_eq!(second_rx.blocking_recv().ok(), Some(ApprovalDecision::Deny));
+        assert!(!registry.resolve(&first.approval_id, ApprovalDecision::AllowOnce));
+        assert!(!registry.resolve(&second.approval_id, ApprovalDecision::AllowOnce));
+        assert_eq!(registry.deny_all(), 0);
     }
 }

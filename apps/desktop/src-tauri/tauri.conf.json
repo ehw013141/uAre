@@ -28,6 +28,18 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": false,
     "icon": ["icons/icon.ico", "icons/icon.png"]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEYyRERGRUFDNTBBQkM5MTkKUldRWnlhdFFyUDdkOGhBMTBsM1pxYS9DOStOZmVhbU05R2xwYU56cmhlck9ZTytBaVQxRGlSMUsK",
+      "windows": {
+        "installMode": "passive"
+      },
+      "endpoints": [
+        "https://github.com/ehw013141/uAre/releases/latest/download/latest.json"
+      ]
+    }
   }
 }

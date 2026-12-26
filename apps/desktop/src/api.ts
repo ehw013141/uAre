@@ -274,6 +274,16 @@ export interface SendAck {
 
 export type GracefulAction = "retry" | "check_key" | "open_provider_settings";
 
+/** 更新状态（与 Rust 侧 `UpdateStatus` 的 `kind` 标签一一对应）。 */
+export type UpdateStatus =
+  | { kind: "idle" }
+  | { kind: "checking" }
+  | { kind: "up_to_date"; current_version: string }
+  | { kind: "portable_available"; version: string; notes?: string | null; release_url: string }
+  | { kind: "downloading"; version: string }
+  | { kind: "ready_to_restart"; version: string; notes?: string | null }
+  | { kind: "failed"; message: string };
+
 export interface GracefulError {
   message: string;
   action: GracefulAction;
@@ -388,6 +398,10 @@ export const api = {
   setAgentSkills: (agentId: string, enabledSkills: string[]) =>
     invoke<AgentPolicyView>("set_agent_skills", { agentId, enabledSkills }),
   openSkillsDir: () => invoke<string>("open_skills_dir"),
+  getUpdateStatus: () => invoke<UpdateStatus>("get_update_status"),
+  checkForUpdate: () => invoke<UpdateStatus>("check_for_update"),
+  installReadyUpdate: () => invoke<void>("install_ready_update"),
+  openReleasePage: (url: string) => invoke<void>("open_release_page", { url }),
 };
 
 export function errorText(err: unknown): string {

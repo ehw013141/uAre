@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
+import { listen } from "@tauri-apps/api/event";
 import SettingsDrawer from "./SettingsDrawer.vue";
 import SidebarList from "./SidebarList.vue";
 import MessageStream from "./MessageStream.vue";
@@ -14,6 +15,7 @@ import {
   type NotificationsConfig,
   type ProviderConfig,
   type ReasoningEffort,
+  type UpdateStatus,
 } from "../api";
 import { phaseText, useChatRuntime } from "../composables/useChatRuntime";
 import { armNotifySound } from "../utils/sound";
@@ -53,6 +55,13 @@ const {
 
 const drawerOpen = ref(false);
 const sidebarCollapsed = ref(false);
+const updateStatus = ref<UpdateStatus>({ kind: "idle" });
+let unlistenUpdateStatus: (() => void) | null = null;
+const hasUpdateBadge = computed(
+  () =>
+    updateStatus.value.kind === "ready_to_restart" ||
+    updateStatus.value.kind === "portable_available",
+);
 const sidebarRef = ref<InstanceType<typeof SidebarList> | null>(null);
 const streamRef = ref<InstanceType<typeof MessageStream> | null>(null);
 const composerRef = ref<InstanceType<typeof MessageComposer> | null>(null);
@@ -175,12 +184,27 @@ onMounted(() => {
   window.addEventListener("pointerdown", onFirstGesture, { once: true, capture: true });
   window.addEventListener("keydown", onFirstGesture, { once: true, capture: true });
   void runtime.start();
+  void api
+    .getUpdateStatus()
+    .then((status) => {
+      updateStatus.value = status;
+    })
+    .catch(() => {});
+  void listen<UpdateStatus>("uare://update_status", (event) => {
+    updateStatus.value = event.payload;
+  })
+    .then((unlisten) => {
+      unlistenUpdateStatus = unlisten;
+    })
+    .catch(() => {});
 });
 
 onUnmounted(() => {
   window.removeEventListener("keydown", onWindowKeydown);
   window.removeEventListener("pointerdown", onFirstGesture, { capture: true });
   window.removeEventListener("keydown", onFirstGesture, { capture: true });
+  unlistenUpdateStatus?.();
+  unlistenUpdateStatus = null;
   runtime.teardown();
 });
 </script>
@@ -227,11 +251,16 @@ onUnmounted(() => {
         </div>
         <button
           type="button"
-          class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-sm)] text-[20px] leading-none text-muted transition-colors hover:bg-white hover:text-ink"
+          class="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-sm)] text-[20px] leading-none text-muted transition-colors hover:bg-white hover:text-ink"
           aria-label="更多设置"
           @click="drawerOpen = true"
         >
           ⋯
+          <span
+            v-if="hasUpdateBadge"
+            class="absolute right-1 top-1 h-[6px] w-[6px] rounded-full bg-[#22C55E]"
+            aria-hidden="true"
+          ></span>
         </button>
       </header>
 
@@ -315,6 +344,7 @@ onUnmounted(() => {
       :presets="presets"
       :provider="provider"
       :notifications="notifications"
+      :update-status="updateStatus"
       @close="drawerOpen = false"
       @switch-agent="onSwitchAgent"
       @preferences-updated="emit('preferences-updated', $event)"
