@@ -21,7 +21,6 @@ pub fn bootstrap(data_dir: &Path) -> Result<BootstrapReport, StorageError> {
         SKILLS_DIR,
         WORKSPACE_DIR,
         "agents",
-        "presets",
         crate::workspace::WORKSPACES_DIR,
     ] {
         fs::create_dir_all(data_dir.join(dir))?;
@@ -84,7 +83,7 @@ mod tests {
     }
 
     #[test]
-    fn first_bootstrap_expands_full_kit() {
+    fn first_bootstrap_expands_single_default_agent() {
         let dir = temp_dir("first");
         let report = bootstrap(&dir).unwrap();
 
@@ -94,25 +93,97 @@ mod tests {
             "agents/default/SOUL.md",
             "agents/default/onboarding.md",
             "agents/default/MEMORY.md",
-            "presets/xiaoman/agent.toml",
-            "presets/xiaoman/SOUL.md",
+            "agents/default/policy.toml",
         ] {
             assert!(dir.join(rel).is_file(), "missing {rel}");
             assert!(report.created.iter().any(|c| c == rel), "not created {rel}");
         }
         assert!(dir.join("skills").is_dir());
         assert!(dir.join("workspace").is_dir());
+        assert!(!dir.join("presets").exists());
         assert!(report.skipped.is_empty());
 
+        let agent_ids: Vec<String> = fs::read_dir(dir.join("agents"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(agent_ids, vec!["default".to_string()]);
+        assert!(!dir.join("agents/xiaoman").exists());
+
         let default_soul = fs::read_to_string(dir.join("agents/default/SOUL.md")).unwrap();
-        let xiaoman_soul = fs::read_to_string(dir.join("presets/xiaoman/SOUL.md")).unwrap();
-        assert!(default_soul.contains("小芽"));
-        assert!(xiaoman_soul.contains("小满"));
+        assert!(default_soul.contains("我是小芽"));
+        assert!(default_soul.contains("干活永远排第一"));
+        assert!(default_soul.contains("SKILL.md"));
+        assert!(!default_soul.contains("小满"));
+
+        let policy = crate::policy::load_policy(&dir, "default").unwrap();
+        assert_eq!(policy.scope, crate::policy::PermissionScope::Workspace);
+        assert!(policy.enabled_skills.is_empty());
 
         let cfg = crate::config::load_config(&dir).unwrap();
+        assert_eq!(cfg.active.agent_id, "default");
         assert_eq!(
             cfg.provider.reasoning_effort,
             crate::config::ReasoningEffort::Low
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebootstrap_keeps_existing_custom_partners_intact() {
+        let dir = temp_dir("legacy");
+        let legacy = dir.join("agents/xiaoman");
+        let writer = dir.join("agents/writer");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir_all(&writer).unwrap();
+        fs::write(
+            legacy.join("agent.toml"),
+            "id = \"xiaoman\"\nname = \"小满\"\ndescription = \"老伙伴\"\ngreeting = \"你好\"\ntags = [\"老用户\"]\n",
+        )
+        .unwrap();
+        fs::write(legacy.join("SOUL.md"), "老配置的小满人设\n").unwrap();
+        fs::write(
+            legacy.join("policy.toml"),
+            "scope = \"global\"\nenabled_skills = []\n",
+        )
+        .unwrap();
+        fs::write(
+            writer.join("agent.toml"),
+            "id = \"writer\"\nname = \"写作搭子\"\ndescription = \"自定义\"\ngreeting = \"嗨\"\ntags = [\"写作\"]\n",
+        )
+        .unwrap();
+        fs::write(writer.join("SOUL.md"), "自定义写作人设\n").unwrap();
+
+        bootstrap(&dir).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(legacy.join("SOUL.md")).unwrap(),
+            "老配置的小满人设\n"
+        );
+        assert_eq!(
+            fs::read_to_string(legacy.join("policy.toml")).unwrap(),
+            "scope = \"global\"\nenabled_skills = []\n"
+        );
+        assert_eq!(
+            fs::read_to_string(writer.join("SOUL.md")).unwrap(),
+            "自定义写作人设\n"
+        );
+        assert!(dir.join("agents/default/SOUL.md").is_file());
+        assert!(legacy.join("agent.toml").is_file());
+        assert!(writer.join("agent.toml").is_file());
+
+        let ids: Vec<String> = crate::agents::list_agents(&dir)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(ids, vec!["default", "writer", "xiaoman"]);
+        assert_eq!(
+            crate::agents::switch_agent(&dir, "xiaoman").unwrap().name,
+            "小满"
         );
 
         let _ = fs::remove_dir_all(&dir);

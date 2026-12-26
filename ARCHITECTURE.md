@@ -16,7 +16,7 @@ uAre 是一个**本地优先、单窗轻量、可携带**的桌面 AI 伙伴：
 2. 双模式数据：默认落在 `%APPDATA%\uAre\`；可执行文件同级放置 `portable.flag` 时落在同级 `.\data\`。
 3. 底模可升级、用户数据零丢失：内嵌模板只在“目标不存在”时展开，永不覆盖用户文件。
 4. 凭据隔离：访问密钥只存 Windows Credential Manager，任何配置文件、日志、界面回传都不含明文密钥。
-5. 人格可切换：官方模板（默认伙伴、`小满`）按需实例化为独立目录，切换后主窗即时生效。
+5. 单 Agent 默认起步：全新数据目录只初始化 1 个默认伙伴（`default`，小芽）；底层多伙伴目录隔离与切换能力保留，老用户已有的多个伙伴原样兼容；另提供 `引导学习型` / `空白自定义` 两套极简初始人设模板，可随时在设置里套用。
 6. 全界面大白话：面向普通用户，不出现工程术语与内部实现名词。
 
 ## 3. 非目标（红线）
@@ -53,7 +53,8 @@ crates/uare-storage      纯 Rust 能力层
   paths.rs               %APPDATA%\uAre 与 portable.flag 双模式
   bootstrap.rs           rust-embed 首次启动幂等展开（缺失才补齐）
   config.rs              config.toml 强类型读写，拒绝明文密钥
-  agents.rs              伙伴资料卡、官方模板列举、按需实例化与切换
+  agents.rs              伙伴资料卡、官方模板列举、按需实例化、切换与已有本地伙伴兼容列举
+  soul_templates.rs      初始人设模板清单（引导学习型 / 空白自定义）读取与套用写入
   vault.rs               Windows Credential Manager 封装
   db.rs                  SQLite（WAL）多会话、消息、附件索引、记忆修订、工具调用记录、文件修改台账、未读计数与 FTS5 检索
   policy.rs              伙伴 policy.toml 权限策略读写、缺省兜底、总是允许持久化与恢复默认、核心数据自保路径判定
@@ -80,9 +81,7 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 <data_dir>/
 ├── config.toml
 ├── agents/
-│   ├── default/  agent.toml  SOUL.md  onboarding.md  MEMORY.md  policy.toml
-│   └── xiaoman/  agent.toml  SOUL.md  policy.toml      （切换时按需实例化）
-├── presets/      官方模板只读镜像（由内嵌模板展开）
+│   └── default/  agent.toml  SOUL.md  onboarding.md  MEMORY.md  policy.toml
 ├── skills/       本地技能目录（预留）
 ├── workspaces/   伙伴专属工作区（{agent_id}/，静默创建；workspace 权限仅限此处）
 └── data/

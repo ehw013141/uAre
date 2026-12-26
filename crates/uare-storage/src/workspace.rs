@@ -7,7 +7,7 @@ use crate::policy::{ensure_policy, PermissionScope};
 use crate::{StorageError, Templates};
 
 pub const WORKSPACES_DIR: &str = "workspaces";
-pub const BUILTIN_AGENTS: [&str; 2] = ["default", "xiaoman"];
+pub const BUILTIN_AGENTS: [&str; 1] = ["default"];
 
 pub fn safe_agent_id(agent_id: &str) -> bool {
     if agent_id.is_empty() || agent_id.len() > 64 {
@@ -310,6 +310,7 @@ mod tests {
         let dir = temp_dir("slug");
         assert_eq!(generate_agent_id(&dir, "小满"), "agent");
         assert_eq!(generate_agent_id(&dir, "Xiao Man"), "xiao_man");
+        fs::create_dir_all(dir.join("agents").join("xiaoman")).unwrap();
         let conflicted = generate_agent_id(&dir, "xiaoman");
         assert_ne!(conflicted, "xiaoman");
         assert!(conflicted.starts_with("xiaoman_"));

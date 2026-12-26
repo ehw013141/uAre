@@ -86,6 +86,9 @@ pub fn run() {
             commands::test_and_save_provider,
             commands::update_preferences,
             commands::get_active_agent_and_presets,
+            commands::list_soul_templates,
+            commands::read_agent_soul,
+            commands::apply_soul_template,
             commands::switch_agent,
             commands::open_data_dir,
             commands::list_conversations,
@@ -133,7 +136,6 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use uare_engine::prompt::build_system_prompt;
-    use uare_storage::agents::instantiate_preset;
     use uare_storage::bootstrap;
     use uare_storage::db::{ChatDb, Conversation};
     use uare_storage::{load_config, save_config, AgentMeta};
@@ -172,26 +174,36 @@ mod tests {
     fn conversation_prompt_uses_own_agent_when_active_agent_differs() {
         let dir = temp_dir("cross-agent");
         bootstrap(&dir).unwrap();
-        instantiate_preset(&dir, "xiaoman").unwrap();
+
+        let writer = dir.join("agents/writer");
+        std::fs::create_dir_all(&writer).unwrap();
+        std::fs::write(
+            writer.join("agent.toml"),
+            "id = \"writer\"\nname = \"写作搭子\"\ndescription = \"帮你改稿\"\ngreeting = \"你好\"\ntags = [\"写作\"]\n",
+        )
+        .unwrap();
+        std::fs::write(writer.join("SOUL.md"), "我是写作搭子").unwrap();
 
         let mut cfg = load_config(&dir).unwrap();
         cfg.active.agent_id = "default".to_string();
         save_config(&dir, &cfg).unwrap();
 
         let db = ChatDb::open(&dir).unwrap();
-        let xiaoman = db.create_conversation("xiaoman", "小满", "你好").unwrap();
+        let mate = db
+            .create_conversation("writer", "写作搭子", "你好")
+            .unwrap();
         let xiaoya = db.create_conversation("default", "小芽", "你好").unwrap();
 
-        let (agent, prompt) = prompt_for(&dir, &xiaoman);
-        assert_eq!(agent.id, "xiaoman");
-        assert_eq!(agent.name, "小满");
-        assert!(prompt.contains("我是小满"));
+        let (agent, prompt) = prompt_for(&dir, &mate);
+        assert_eq!(agent.id, "writer");
+        assert_eq!(agent.name, "写作搭子");
+        assert!(prompt.contains("我是写作搭子"));
         assert!(!prompt.contains("我是小芽"));
 
         let (other, other_prompt) = prompt_for(&dir, &xiaoya);
         assert_eq!(other.id, "default");
         assert!(other_prompt.contains("我是小芽"));
-        assert!(!other_prompt.contains("我是小满"));
+        assert!(!other_prompt.contains("我是写作搭子"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

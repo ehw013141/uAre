@@ -38,6 +38,13 @@ export interface AgentAndPresets {
   presets: AgentMeta[];
 }
 
+export interface SoulTemplate {
+  id: string;
+  name: string;
+  description: string;
+  content: string;
+}
+
 export interface ProviderInput {
   preset: string;
   base_url: string;
@@ -269,6 +276,10 @@ export const api = {
       { reasoningEffort, notifications },
     ),
   agentAndPresets: () => invoke<AgentAndPresets>("get_active_agent_and_presets"),
+  listSoulTemplates: () => invoke<SoulTemplate[]>("list_soul_templates"),
+  readAgentSoul: (agentId: string) => invoke<string>("read_agent_soul", { agentId }),
+  applySoulTemplate: (agentId: string, templateId: string) =>
+    invoke<void>("apply_soul_template", { agentId, templateId }),
   switchAgent: (agentId: string) => invoke<AgentMeta>("switch_agent", { agentId }),
   openDataDir: () => invoke<string>("open_data_dir"),
   listConversations: () => invoke<Conversation[]>("list_conversations"),

@@ -61,6 +61,28 @@ pub fn list_presets() -> Result<Vec<AgentMeta>, StorageError> {
         .collect()
 }
 
+pub fn list_agents(data_dir: &Path) -> Result<Vec<AgentMeta>, StorageError> {
+    let mut ids = list_agent_ids();
+    let mut local: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(data_dir.join("agents")) {
+        for entry in entries.flatten() {
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if crate::workspace::safe_agent_id(&name) && !ids.iter().any(|x| x == &name) {
+                local.push(name);
+            }
+        }
+    }
+    local.sort();
+    ids.extend(local);
+    Ok(ids
+        .iter()
+        .filter_map(|id| read_agent(data_dir, id).ok())
+        .collect())
+}
+
 pub fn read_preset_meta(agent_id: &str) -> Result<AgentMeta, StorageError> {
     let prefix =
         source_prefix(agent_id).ok_or_else(|| StorageError::UnknownPreset(agent_id.to_string()))?;
@@ -68,8 +90,21 @@ pub fn read_preset_meta(agent_id: &str) -> Result<AgentMeta, StorageError> {
 }
 
 pub fn instantiate_preset(data_dir: &Path, agent_id: &str) -> Result<(), StorageError> {
-    let prefix =
-        source_prefix(agent_id).ok_or_else(|| StorageError::UnknownPreset(agent_id.to_string()))?;
+    if !crate::workspace::safe_agent_id(agent_id) {
+        return Err(StorageError::UnknownPreset(agent_id.to_string()));
+    }
+    let Some(prefix) = source_prefix(agent_id) else {
+        if data_dir
+            .join("agents")
+            .join(agent_id)
+            .join("agent.toml")
+            .is_file()
+        {
+            crate::workspace::ensure_agent_ready(data_dir, agent_id)?;
+            return Ok(());
+        }
+        return Err(StorageError::UnknownPreset(agent_id.to_string()));
+    };
     let target_root = data_dir.join("agents").join(agent_id);
     fs::create_dir_all(&target_root)?;
 
@@ -139,33 +174,62 @@ mod tests {
     }
 
     #[test]
-    fn presets_include_default_and_xiaoman() {
+    fn presets_only_include_default() {
         let presets = list_presets().unwrap();
         let ids: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, vec!["default", "xiaoman"]);
-        let xiaoman = presets.iter().find(|p| p.id == "xiaoman").unwrap();
-        assert_eq!(xiaoman.name, "小满");
-        assert!(!xiaoman.greeting.is_empty());
-        assert!(!xiaoman.tags.is_empty());
+        assert_eq!(ids, vec!["default"]);
+        assert_eq!(presets[0].name, "小芽");
+        assert!(!presets[0].greeting.is_empty());
+        assert!(!presets[0].tags.is_empty());
+    }
+
+    fn write_local_agent(dir: &Path, id: &str, name: &str) {
+        let root = dir.join("agents").join(id);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("agent.toml"),
+            format!(
+                "id = \"{id}\"\nname = \"{name}\"\ndescription = \"本地伙伴\"\ngreeting = \"你好\"\ntags = [\"本地\"]\n"
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("SOUL.md"), format!("我是{name}")).unwrap();
+    }
+
+    #[test]
+    fn list_agents_keeps_existing_local_partners() {
+        let dir = temp_dir("local-agents");
+        crate::bootstrap::bootstrap(&dir).unwrap();
+        write_local_agent(&dir, "writer", "写作搭子");
+
+        let agents = list_agents(&dir).unwrap();
+        let ids: Vec<&str> = agents.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec!["default", "writer"]);
+        assert_eq!(agents[1].name, "写作搭子");
+        assert!(list_presets().unwrap().iter().all(|p| p.id != "writer"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn switch_agent_instantiates_preset_and_persists_active_id() {
         let dir = temp_dir("switch");
         crate::bootstrap::bootstrap(&dir).unwrap();
+        write_local_agent(&dir, "writer", "写作搭子");
 
-        let active = switch_agent(&dir, "xiaoman").unwrap();
-        assert_eq!(active.id, "xiaoman");
-        assert_eq!(active.name, "小满");
-        assert!(dir.join("agents/xiaoman/SOUL.md").is_file());
+        let active = switch_agent(&dir, "writer").unwrap();
+        assert_eq!(active.id, "writer");
+        assert_eq!(active.name, "写作搭子");
+        assert!(dir.join("agents/writer/SOUL.md").is_file());
 
         let cfg = load_config(&dir).unwrap();
-        assert_eq!(cfg.active.agent_id, "xiaoman");
+        assert_eq!(cfg.active.agent_id, "writer");
 
         let active_meta = read_active_agent(&dir, &cfg.active.agent_id).unwrap();
         assert_eq!(active_meta.greeting, active.greeting);
 
         assert!(switch_agent(&dir, "../evil").is_err());
+        assert!(switch_agent(&dir, "xiaoman").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

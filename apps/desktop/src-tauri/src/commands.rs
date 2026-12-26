@@ -21,7 +21,7 @@ use uare_engine::{
     ToolExecutionResult, ToolExecutor,
 };
 use uare_storage::agents::{
-    instantiate_preset, list_presets, read_active_agent, read_agent,
+    instantiate_preset, list_agents, read_active_agent, read_agent,
     switch_agent as storage_switch_agent,
 };
 use uare_storage::attachments::{self, StagedAttachment};
@@ -34,6 +34,7 @@ use uare_storage::policy::{
     set_policy_scope, PermissionScope,
 };
 use uare_storage::skills::{self, SkillMeta};
+use uare_storage::soul_templates::{self, SoulTemplate};
 use uare_storage::workspace::{display_path, ensure_workspace};
 use uare_storage::{
     bootstrap_app, load_config, save_config, test_and_save_provider as storage_test_and_save,
@@ -416,8 +417,25 @@ pub fn get_active_agent_and_presets() -> Result<AgentAndPresets, String> {
     let paths = AppPaths::resolve();
     let cfg = load_config(&paths.data_dir).map_err(msg)?;
     let active = read_active_agent(&paths.data_dir, &cfg.active.agent_id).map_err(msg)?;
-    let presets = list_presets().map_err(msg)?;
+    let presets = list_agents(&paths.data_dir).map_err(msg)?;
     Ok(AgentAndPresets { active, presets })
+}
+
+#[tauri::command]
+pub fn list_soul_templates() -> Vec<SoulTemplate> {
+    soul_templates::list_soul_templates()
+}
+
+#[tauri::command]
+pub fn read_agent_soul(agent_id: String) -> Result<String, String> {
+    let paths = AppPaths::resolve();
+    soul_templates::read_soul(&paths.data_dir, &agent_id).map_err(msg)
+}
+
+#[tauri::command]
+pub fn apply_soul_template(agent_id: String, template_id: String) -> Result<(), String> {
+    let paths = AppPaths::resolve();
+    soul_templates::apply_soul_template(&paths.data_dir, &agent_id, &template_id).map_err(msg)
 }
 
 #[tauri::command]

@@ -9,6 +9,7 @@ import {
   type ProviderConfig,
   type ReasoningEffort,
   type SkillMeta,
+  type SoulTemplate,
 } from "../api";
 import { providerPresets } from "../constants/providers";
 import MemoryDrawer from "./MemoryDrawer.vue";
@@ -58,6 +59,10 @@ const resettingPolicy = ref(false);
 const savingSkills = ref(false);
 const confirmOpen = ref(false);
 const confirmChecked = ref(false);
+const soulTemplates = ref<SoulTemplate[]>([]);
+const soulText = ref("");
+const pendingTemplate = ref<SoulTemplate | null>(null);
+const applyingSoul = ref(false);
 
 const providerOptions = providerPresets;
 
@@ -184,7 +189,11 @@ async function openWorkspace() {
 watch(
   () => [props.open, props.activeId],
   () => {
-    if (props.open) void loadPolicy();
+    if (props.open) {
+      void loadPolicy();
+      void loadSoulTemplates();
+      void loadSoul();
+    }
   },
   { immediate: true },
 );
@@ -192,7 +201,10 @@ watch(
 watch(
   () => props.open,
   (value) => {
-    if (!value) cancelGlobal();
+    if (!value) {
+      cancelGlobal();
+      cancelTemplate();
+    }
   },
 );
 
@@ -226,6 +238,57 @@ watch(presetId, (id) => {
 
 function chooseAgent(agent: AgentMeta) {
   emit("switch-agent", agent.id);
+}
+
+async function loadSoulTemplates() {
+  try {
+    soulTemplates.value = await api.listSoulTemplates();
+  } catch (err) {
+    emit("toast", errorText(err));
+  }
+}
+
+async function loadSoul() {
+  if (!props.activeId) return;
+  try {
+    soulText.value = await api.readAgentSoul(props.activeId);
+  } catch (err) {
+    soulText.value = "";
+    emit("toast", errorText(err));
+  }
+}
+
+function chooseTemplate(template: SoulTemplate) {
+  if (applyingSoul.value) return;
+  if (soulText.value.trim()) {
+    pendingTemplate.value = template;
+    return;
+  }
+  void applyTemplate(template);
+}
+
+function cancelTemplate() {
+  pendingTemplate.value = null;
+}
+
+async function applyTemplate(template: SoulTemplate) {
+  if (applyingSoul.value) return;
+  applyingSoul.value = true;
+  try {
+    await api.applySoulTemplate(props.activeId, template.id);
+    soulText.value = template.content;
+    pendingTemplate.value = null;
+    emit("toast", `已套用「${template.name}」人设模板`);
+  } catch (err) {
+    emit("toast", errorText(err));
+  } finally {
+    applyingSoul.value = false;
+  }
+}
+
+async function confirmTemplate() {
+  if (!pendingTemplate.value || applyingSoul.value) return;
+  await applyTemplate(pendingTemplate.value);
 }
 
 async function chooseEffort(value: ReasoningEffort) {
@@ -375,6 +438,28 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
               <span class="mt-0.5 block truncate text-[11px] text-muted">{{ agent.description }}</span>
             </span>
           </button>
+        </div>
+      </section>
+
+      <section>
+        <h2 class="mb-2 text-[12px] font-medium text-muted">人设</h2>
+        <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
+          <p class="text-[11px] leading-relaxed text-muted">
+            套用初始模板会替换「{{ activeName }}」当前的 SOUL.md 人设。
+          </p>
+          <div class="mt-2 grid grid-cols-2 gap-2">
+            <button
+              v-for="template in soulTemplates"
+              :key="template.id"
+              type="button"
+              class="rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] font-medium text-ink transition-colors hover:bg-canvas disabled:opacity-60"
+              :disabled="applyingSoul"
+              :title="template.description"
+              @click="chooseTemplate(template)"
+            >
+              {{ template.name }}
+            </button>
+          </div>
         </div>
       </section>
 
@@ -668,6 +753,38 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
           @click="confirmGlobal"
         >
           确认开启
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <div
+    v-if="open && pendingTemplate"
+    class="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-6"
+    @click.self="cancelTemplate"
+  >
+    <div
+      class="w-[300px] max-w-full rounded-[var(--radius-lg)] bg-white p-4 shadow-[0_12px_32px_rgba(16,24,40,0.18)]"
+    >
+      <h3 class="text-[14px] font-semibold text-ink">套用「{{ pendingTemplate.name }}」？</h3>
+      <p class="mt-2 text-[12px] leading-relaxed text-muted">
+        将替换当前伙伴的人设设定，确认继续？
+      </p>
+      <div class="mt-4 flex justify-end gap-2">
+        <button
+          type="button"
+          class="rounded-[var(--radius-sm)] border border-line bg-white px-3 py-1.5 text-[12px] text-ink"
+          @click="cancelTemplate"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          class="rounded-[var(--radius-sm)] bg-accent px-3 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
+          :disabled="applyingSoul"
+          @click="confirmTemplate"
+        >
+          确认替换
         </button>
       </div>
     </div>

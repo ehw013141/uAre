@@ -7,6 +7,7 @@ pub mod memory;
 pub mod paths;
 pub mod policy;
 pub mod skills;
+pub mod soul_templates;
 pub mod vault;
 pub mod workspace;
 
@@ -43,6 +44,8 @@ pub enum StorageError {
     InvalidConfig(String),
     #[error("找不到对应的伙伴模板：{0}")]
     UnknownPreset(String),
+    #[error("找不到对应的初始模板：{0}")]
+    UnknownTemplate(String),
     #[error("{0}")]
     Provider(String),
     #[error("{0}")]
