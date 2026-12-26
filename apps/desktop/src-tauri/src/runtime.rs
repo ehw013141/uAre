@@ -560,6 +560,8 @@ pub fn normalize_decision(tool_name: &str, decision: ApprovalDecision) -> Approv
     decision
 }
 
+// 供桌面壳兼容保留；引擎 `runner` 已直接使用 `uare_storage::policy::allow_tool_always`。
+#[allow(dead_code)]
 pub fn persist_allow_always(
     data_dir: &Path,
     agent_id: &str,

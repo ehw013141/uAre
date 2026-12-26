@@ -1,27 +1,19 @@
-use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use serde::Serialize;
-use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use tokio_util::sync::CancellationToken;
-use uare_engine::memory_extractor::{extract_ops, should_extract};
-use uare_engine::prompt::{build_system_prompt, completes_onboarding};
-use uare_engine::tools::ToolSession;
-use uare_engine::{
-    estimate_history_entry_tokens, estimate_text_tokens, resolve_window_anchor, WindowEntry,
+use uare_engine::runner::{
+    self, ApprovalGate, ApprovalRequest, PersistDecision, PreparedTurn, RunnerHooks, RunnerPhase,
+    ToolStepEvent,
 };
 use uare_engine::{
-    stream_chat, test_and_save_provider as engine_test_and_save, ApprovalDecision, ChatMessage,
-    ChatRequest, EngineEvent, ErrorAction, ErrorGraceful, MessageAttachment, ToolBridge,
-    ToolCallRequest, ToolExecution, ToolExecutionResult, ToolExecutor,
+    test_and_save_provider as engine_test_and_save, ApprovalDecision, ErrorAction, ErrorGraceful,
 };
 use uare_storage::agents::{
     instantiate_preset, list_agents, read_active_agent, read_agent,
@@ -46,8 +38,8 @@ use uare_storage::{
 
 use crate::runtime::{
     await_approval, now_ms, ApprovalRegistry, CompletionNotice, GenerationPhase,
-    PendingApprovalView, ReserveError, RuntimeSnapshot, StreamEvent, ToolEvent, UiPresenceState,
-    APPROVAL_TIMEOUT,
+    GenerationRegistry, PendingApprovalView, ReserveError, RuntimeSnapshot, StreamEvent, ToolEvent,
+    UiPresenceState, APPROVAL_TIMEOUT,
 };
 use crate::tray;
 
@@ -55,7 +47,6 @@ const STREAM_EVENT: &str = "uare://stream";
 const UNREAD_CLEARED_EVENT: &str = "uare://unread_cleared";
 const NOTIFY_SOUND_EVENT: &str = "uare://notify_sound";
 const MEMORY_UPDATED_EVENT: &str = "uare://memory_updated";
-const DEEP_THINKING_DELAY: Duration = Duration::from_secs(10);
 
 fn msg(err: StorageError) -> String {
     match err {
@@ -152,16 +143,6 @@ pub struct MemoryStateView {
     limit: usize,
     percent: usize,
     auto_remember: bool,
-}
-
-struct PreparedGeneration {
-    conversation_id: String,
-    generation_id: u64,
-    request: ChatRequest,
-    flash_enabled: bool,
-    sound_enabled: bool,
-    trigger_memory: bool,
-    user_message: Option<Message>,
 }
 
 pub(crate) fn emit_stream(app: &AppHandle, event: StreamEvent) {
@@ -806,59 +787,34 @@ pub(crate) fn agent_for_conversation(
     read_agent(data_dir, &conversation.agent_id).map_err(graceful)
 }
 
-fn running_summary(tool_name: &str, target_path: &str) -> String {
-    let action = match tool_name {
-        "list_dir" => "正在查看",
-        "read_file" => "正在读取",
-        "search_text" => "正在查找",
-        "write_file" => "正在修改",
-        "delete_file" => "正在删除",
-        "run_shell" => "正在执行命令",
-        "fetch_url" => "正在查看网页",
-        "read_skill" => "正在查阅技能",
-        _ => "正在处理",
-    };
-    if target_path.is_empty() {
-        format!("{action}…")
-    } else {
-        format!("{action} {target_path}…")
+fn tool_event_from_step(step: ToolStepEvent) -> ToolEvent {
+    ToolEvent {
+        call_id: step.call_id,
+        approval_id: step.approval_id,
+        tool_name: step.tool_name,
+        target_path: step.target_path,
+        status: step.status,
+        summary: step.summary,
+        detail_text: step.detail_text,
+        diff_preview: step.diff_preview,
+        warning: step.warning,
     }
 }
 
-fn denied_text(tool_name: &str) -> String {
-    if tool_name == "delete_file" {
-        "用户没有同意这次删除，文件保持原样。请不要再执行删除，可以问问用户接下来怎么办。"
-            .to_string()
-    } else if tool_name == "run_shell" {
-        "用户没有同意这次命令执行，命令没有运行。请不要再尝试执行，可以问问用户接下来怎么办。"
-            .to_string()
-    } else {
-        "用户没有同意这次修改，文件保持原样。请不要再执行修改，可以问问用户想怎么调整。".to_string()
-    }
-}
-
-struct ToolRuntimeContext {
+/// 薄审批适配层：把引擎的审批请求映射到桌面审批卡与事件流。
+struct DesktopApprovalGate {
     app: AppHandle,
-    data_dir: PathBuf,
-    db: ChatDb,
     approvals: Arc<ApprovalRegistry>,
     presence: Arc<Mutex<UiPresenceState>>,
+    db: ChatDb,
     conversation_id: String,
     generation_id: u64,
-    agent_id: String,
-    agent_name: String,
-    session: ToolSession,
     cancel: CancellationToken,
-    session_write_allowed: Arc<AtomicBool>,
     flash_enabled: bool,
     sound_enabled: bool,
 }
 
-impl ToolRuntimeContext {
-    fn emit_tool(&self, event: StreamEvent) {
-        emit_stream(&self.app, event);
-    }
-
+impl DesktopApprovalGate {
     fn notify_pending_approval(&self) {
         let notice = self
             .presence
@@ -873,183 +829,240 @@ impl ToolRuntimeContext {
             return;
         }
         let total_unread = self.db.total_unread_count().unwrap_or(0);
-        apply_completion_notice(
+        emit_completion_notice(
             &self.app,
             &self.conversation_id,
             total_unread.max(1),
             notice,
         );
     }
+}
 
-    async fn run(&self, call: ToolCallRequest) -> ToolExecutionResult {
-        let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
-        let plan = self.session.plan(&call.name, &args);
-        let running_text = running_summary(&call.name, &plan.target_path);
-        let call_id = match self.db.add_tool_call(
-            &self.conversation_id,
-            &call.name,
-            &plan.target_path,
-            "running",
-            &running_text,
-            None,
-        ) {
-            Ok(record) => record.id,
-            Err(_) => String::new(),
-        };
-        self.emit_tool(StreamEvent::tool_started(
-            &self.conversation_id,
-            self.generation_id,
-            ToolEvent {
-                call_id: call_id.clone(),
-                approval_id: None,
-                tool_name: call.name.clone(),
-                target_path: plan.target_path.clone(),
-                status: "running".to_string(),
-                summary: running_text,
-                detail_text: None,
-                diff_preview: plan.diff_preview.clone(),
-                warning: None,
-            },
-        ));
-
-        let mut denial: Option<String> = None;
-        let mut always_tool: Option<String> = None;
-        let mut approval_id: Option<String> = None;
-        if plan.blocked.is_none() && plan.needs_approval {
-            let allowed_for_session =
-                call.name == "write_file" && self.session_write_allowed.load(Ordering::SeqCst);
-            if !allowed_for_session {
-                // 审批前不再做跨伙伴 24 小时查询；字段保留兼容前端。
-                let warning: Option<String> = None;
-                let (view, receiver) = self.approvals.register(
-                    &self.conversation_id,
-                    self.generation_id,
-                    &call.name,
-                    &plan.target_path,
-                    plan.diff_preview.clone(),
-                    warning,
-                );
-                approval_id = Some(view.approval_id.clone());
-                self.emit_tool(StreamEvent::approval_required(
+impl ApprovalGate for DesktopApprovalGate {
+    fn request_approval<'a>(
+        &'a self,
+        request: ApprovalRequest,
+    ) -> Pin<Box<dyn Future<Output = (Option<String>, ApprovalDecision)> + Send + 'a>> {
+        Box::pin(async move {
+            let (view, receiver) = self.approvals.register(
+                &self.conversation_id,
+                self.generation_id,
+                &request.tool_name,
+                &request.target_path,
+                request.diff_preview.clone(),
+                request.warning.clone(),
+            );
+            let approval_id = view.approval_id.clone();
+            emit_stream(
+                &self.app,
+                StreamEvent::approval_required(
                     &self.conversation_id,
                     self.generation_id,
                     ToolEvent {
-                        call_id: call_id.clone(),
-                        approval_id: Some(view.approval_id.clone()),
-                        tool_name: view.tool_name.clone(),
-                        target_path: view.target_path.clone(),
+                        call_id: request.call_id,
+                        approval_id: Some(approval_id.clone()),
+                        tool_name: view.tool_name,
+                        target_path: view.target_path,
                         status: "pending_approval".to_string(),
-                        summary: view.summary.clone(),
+                        summary: view.summary,
                         detail_text: None,
-                        diff_preview: view.diff_preview.clone(),
-                        warning: view.warning.clone(),
+                        diff_preview: view.diff_preview,
+                        warning: view.warning,
                     },
-                ));
-                self.notify_pending_approval();
-                let decision =
-                    await_approval(receiver, self.cancel.clone(), APPROVAL_TIMEOUT).await;
-                self.approvals.discard(&view.approval_id);
-                match decision {
-                    ApprovalDecision::AllowOnce => {}
-                    ApprovalDecision::AllowSessionWrite => {
-                        self.session_write_allowed.store(true, Ordering::SeqCst);
-                    }
-                    ApprovalDecision::AllowAlways => {
-                        if let Ok(true) = crate::runtime::persist_allow_always(
-                            &self.data_dir,
-                            &self.agent_id,
-                            &call.name,
-                        ) {
-                            always_tool = Some(call.name.clone());
-                        }
-                    }
-                    ApprovalDecision::Deny => {
-                        denial = Some(denied_text(&call.name));
-                    }
-                }
-            }
-        }
-
-        let execution = match denial {
-            Some(message) => ToolExecution {
-                tool_name: call.name.clone(),
-                target_path: plan.target_path.clone(),
-                status: "denied".to_string(),
-                summary: match call.name.as_str() {
-                    "delete_file" => "已拒绝删除".to_string(),
-                    "run_shell" => "已拒绝执行命令".to_string(),
-                    _ => "已拒绝修改".to_string(),
-                },
-                detail_text: None,
-                content: message,
-                audit: None,
-            },
-            None => {
-                if let Some(tool) = always_tool.as_deref() {
-                    self.session.allow_always(tool);
-                }
-                self.session.execute(&call.name, args.clone()).await
-            }
-        };
-        if let Some(audit) = &execution.audit {
-            let _ = self.db.record_file_audit(
-                &self.agent_id,
-                &self.agent_name,
-                &self.conversation_id,
-                &audit.file_path,
-                &audit.action,
-                &audit.diff_summary,
+                ),
             );
-        }
-        if !call_id.is_empty() {
-            let _ = self.db.update_tool_call(
-                &call_id,
-                &execution.status,
-                &execution.summary,
-                execution.detail_text.as_deref(),
-            );
-        }
-        let target_path = if execution.target_path.is_empty() {
-            plan.target_path.clone()
-        } else {
-            execution.target_path.clone()
-        };
-        self.emit_tool(StreamEvent::tool_finished(
-            &self.conversation_id,
-            self.generation_id,
-            ToolEvent {
-                call_id: call_id.clone(),
-                approval_id: approval_id.clone(),
-                tool_name: execution.tool_name.clone(),
-                target_path,
-                status: execution.status.clone(),
-                summary: execution.summary.clone(),
-                detail_text: execution.detail_text.clone(),
-                diff_preview: None,
-                warning: None,
-            },
-        ));
-        self.session.execution_result(execution)
+            self.notify_pending_approval();
+            let decision = await_approval(receiver, self.cancel.clone(), APPROVAL_TIMEOUT).await;
+            self.approvals.discard(&approval_id);
+            (Some(approval_id), decision)
+        })
     }
 }
 
-impl ToolExecutor for ToolRuntimeContext {
-    fn is_parallel_safe(&self, name: &str) -> bool {
-        if !matches!(
-            name,
-            "list_dir" | "read_file" | "search_text" | "fetch_url" | "read_skill"
+/// 薄流式适配层：把引擎的流式回调映射到事件流、阶段状态与落库决策。
+struct DesktopRunnerHooks {
+    app: AppHandle,
+    registry: Arc<GenerationRegistry>,
+    presence: Arc<Mutex<UiPresenceState>>,
+    conversation_id: String,
+    generation_id: u64,
+    flash_enabled: bool,
+    sound_enabled: bool,
+    notice: Mutex<Option<CompletionNotice>>,
+}
+
+impl DesktopRunnerHooks {
+    fn take_notice(&self) -> CompletionNotice {
+        self.notice
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or(CompletionNotice {
+                increment_unread: false,
+                flash: false,
+                sound: false,
+            })
+    }
+
+    fn set_typing(&self) -> bool {
+        if !self.registry.set_phase(
+            &self.conversation_id,
+            self.generation_id,
+            GenerationPhase::Typing,
         ) {
             return false;
         }
-        !self.session.policy().needs_approval(name)
+        emit_stream(
+            &self.app,
+            StreamEvent::phase_changed(
+                &self.conversation_id,
+                self.generation_id,
+                GenerationPhase::Typing,
+            ),
+        );
+        true
+    }
+}
+
+impl RunnerHooks for DesktopRunnerHooks {
+    fn is_deleting(&self) -> bool {
+        self.registry
+            .is_deleting(&self.conversation_id, self.generation_id)
     }
 
-    fn execute<'a>(
-        &'a self,
-        call: ToolCallRequest,
-    ) -> Pin<Box<dyn Future<Output = ToolExecutionResult> + Send + 'a>> {
-        Box::pin(self.run(call))
+    fn on_phase(&self, phase: RunnerPhase) {
+        match phase {
+            RunnerPhase::Thinking => {}
+            RunnerPhase::Typing => {
+                self.set_typing();
+            }
+            RunnerPhase::DeepThinking => {
+                if self
+                    .registry
+                    .advance_to_deep_thinking(&self.conversation_id, self.generation_id)
+                {
+                    emit_stream(
+                        &self.app,
+                        StreamEvent::phase_changed(
+                            &self.conversation_id,
+                            self.generation_id,
+                            GenerationPhase::DeepThinking,
+                        ),
+                    );
+                }
+            }
+        }
     }
+
+    fn on_delta(&self, text: &str) {
+        if self.registry.set_phase(
+            &self.conversation_id,
+            self.generation_id,
+            GenerationPhase::Typing,
+        ) {
+            emit_stream(
+                &self.app,
+                StreamEvent::phase_changed(
+                    &self.conversation_id,
+                    self.generation_id,
+                    GenerationPhase::Typing,
+                ),
+            );
+        }
+        self.registry
+            .append_partial(&self.conversation_id, self.generation_id, text);
+        emit_stream(
+            &self.app,
+            StreamEvent::delta(&self.conversation_id, self.generation_id, text),
+        );
+    }
+
+    fn on_tool_started(&self, event: ToolStepEvent) {
+        emit_stream(
+            &self.app,
+            StreamEvent::tool_started(
+                &self.conversation_id,
+                self.generation_id,
+                tool_event_from_step(event),
+            ),
+        );
+    }
+
+    fn on_tool_finished(&self, event: ToolStepEvent) {
+        emit_stream(
+            &self.app,
+            StreamEvent::tool_finished(
+                &self.conversation_id,
+                self.generation_id,
+                tool_event_from_step(event),
+            ),
+        );
+    }
+
+    fn before_persist(&self) -> PersistDecision {
+        let removed = self
+            .registry
+            .finish(&self.conversation_id, self.generation_id);
+        if removed.map(|entry| entry.deleting).unwrap_or(true) {
+            return PersistDecision::Discard;
+        }
+        let notice = self
+            .presence
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .completion_notice(
+                &self.conversation_id,
+                self.flash_enabled,
+                self.sound_enabled,
+            );
+        *self.notice.lock().unwrap() = Some(notice);
+        PersistDecision::Persist {
+            increment_unread: notice.increment_unread,
+        }
+    }
+}
+
+/// RAII 预约托管：未显式 `disarm` 时在 `Drop` 中释放生成位，避免错误路径漏清理。
+struct ReservationGuard {
+    registry: Arc<GenerationRegistry>,
+    conversation_id: String,
+    generation_id: u64,
+    armed: bool,
+}
+
+impl ReservationGuard {
+    fn new(registry: Arc<GenerationRegistry>, conversation_id: &str, generation_id: u64) -> Self {
+        Self {
+            registry,
+            conversation_id: conversation_id.to_string(),
+            generation_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReservationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.registry
+                .finish(&self.conversation_id, self.generation_id);
+        }
+    }
+}
+
+struct PreparedGeneration {
+    conversation_id: String,
+    generation_id: u64,
+    turn: Option<PreparedTurn>,
+    reservation: Option<ReservationGuard>,
+    flash_enabled: bool,
+    sound_enabled: bool,
+    trigger_memory: bool,
+    user_message: Option<Message>,
 }
 
 fn prepare_generation(
@@ -1077,7 +1090,7 @@ fn prepare_generation(
         .get_conversation(conversation_id)
         .map_err(graceful)?
         .ok_or_else(missing_conversation)?;
-    let agent = agent_for_conversation(data_dir, &conversation)?;
+    agent_for_conversation(data_dir, &conversation)?;
     let cfg = load_config(data_dir).map_err(graceful)?;
     let api_key = match vault::load_api_key() {
         Ok(Some(key)) if !key.trim().is_empty() => key,
@@ -1090,10 +1103,6 @@ fn prepare_generation(
         }
         Err(err) => return Err(graceful(err)),
     };
-    let prior_user_count = state
-        .db
-        .count_user_messages(&conversation.agent_id)
-        .unwrap_or(0);
 
     let reservation = match state.registry.try_start(conversation_id) {
         Ok(item) => item,
@@ -1101,217 +1110,54 @@ fn prepare_generation(
         Err(ReserveError::TooMany) => return Err(too_many()),
     };
     let generation_id = reservation.generation_id;
+    let guard = ReservationGuard::new(state.registry.clone(), conversation_id, generation_id);
 
-    let mut inserted_user_id: Option<i64> = None;
-    if let Some(text) = new_user_text {
-        let inserted = state
-            .db
-            .add_user_message(conversation_id, text.trim(), &agent.name);
-        let message = match inserted {
-            Ok((message, _)) => message,
-            Err(err) => {
-                state.registry.finish(conversation_id, generation_id);
-                return Err(graceful(err));
-            }
-        };
-        if !attachment_blobs.is_empty() {
-            if let Err(err) = attachments::bind_attachments(
-                data_dir,
-                &state.db,
-                conversation_id,
-                message.id,
-                attachment_blobs,
-            ) {
-                state.registry.finish(conversation_id, generation_id);
-                return Err(graceful(err));
-            }
-        }
-        inserted_user_id = Some(message.id);
-    }
-
-    let policy = load_policy(data_dir, &agent.id).unwrap_or_default();
-    let system_prompt = match build_system_prompt(
-        data_dir,
-        &agent.id,
-        cfg.active.onboarding_completed,
-        prior_user_count,
-        &cfg.provider.model,
-        &policy,
-    ) {
-        Ok(prompt) => prompt,
-        Err(err) => {
-            state.registry.finish(conversation_id, generation_id);
-            return Err(ErrorGraceful {
-                message: err.to_string(),
-                action: ErrorAction::Retry,
-                code: None,
-            });
-        }
-    };
-
-    if new_user_text.is_some()
-        && completes_onboarding(&agent.id, cfg.active.onboarding_completed, prior_user_count)
-    {
-        let _ = update_config(data_dir, |next| {
-            next.active.onboarding_completed = true;
-        });
-    }
-
-    let history = match state.db.messages(conversation_id) {
-        Ok(items) => items,
-        Err(err) => {
-            state.registry.finish(conversation_id, generation_id);
-            return Err(graceful(err));
-        }
-    };
-    let user_message =
-        inserted_user_id.and_then(|id| history.iter().find(|item| item.id == id).cloned());
-    let anchor = {
-        let user_positions: Vec<usize> = history
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.role == "user")
-            .map(|(idx, _)| idx)
-            .collect();
-        let active_from = user_positions.len().saturating_sub(3);
-        let recent_users: HashSet<usize> = user_positions[active_from..].iter().copied().collect();
-        let entries: Vec<WindowEntry> = history
-            .iter()
-            .enumerate()
-            .map(|(idx, item)| {
-                let attach_text_cost: usize = item
-                    .attachments
-                    .iter()
-                    .filter(|record| record.kind != "image")
-                    .map(|record| {
-                        record
-                            .extracted_text
-                            .as_deref()
-                            .map(estimate_text_tokens)
-                            .unwrap_or(0)
-                    })
-                    .sum();
-                let image_attachments = item
-                    .attachments
-                    .iter()
-                    .filter(|record| record.kind == "image")
-                    .count();
-                let images_active = item.role == "user" && recent_users.contains(&idx);
-                WindowEntry {
-                    id: item.id,
-                    cost: estimate_history_entry_tokens(
-                        &item.content,
-                        attach_text_cost,
-                        image_attachments,
-                        images_active,
-                    ),
-                    is_user: item.role == "user",
-                }
-            })
-            .collect();
-        let budget = cfg
-            .engine
-            .max_context_tokens
-            .saturating_sub(estimate_text_tokens(&system_prompt) + 8);
-        let mut anchors = state
-            .window_anchors
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let previous = anchors.get(conversation_id).copied();
-        let next = resolve_window_anchor(&entries, previous, budget);
-        if let Some(id) = next {
-            anchors.insert(conversation_id.to_string(), id);
-        }
-        next
-    };
-    let history: Vec<Message> = match anchor {
-        Some(from_id) => history
-            .into_iter()
-            .filter(|item| item.id >= from_id)
-            .collect(),
-        None => history,
-    };
-    let mut messages = vec![ChatMessage {
-        role: "system".to_string(),
-        content: system_prompt,
-        attachments: Vec::new(),
-    }];
-    let user_indices: Vec<usize> = history
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| item.role == "user")
-        .map(|(idx, _)| idx)
-        .collect();
-    let active_from = user_indices.len().saturating_sub(3);
-    let active_users: HashSet<usize> = user_indices[active_from..].iter().copied().collect();
-    for (idx, item) in history.into_iter().enumerate() {
-        if item.role != "user" && item.role != "assistant" {
-            continue;
-        }
-        let mut attachments = Vec::new();
-        for record in item.attachments {
-            let image_base64 = if record.kind == "image" && active_users.contains(&idx) {
-                attachments::read_attachment_base64(data_dir, &record).ok()
-            } else {
-                None
-            };
-            attachments.push(MessageAttachment {
-                kind: record.kind,
-                name: record.original_name,
-                mime_type: record.mime_type,
-                extracted_text: record.extracted_text,
-                image_base64,
-            });
-        }
-        messages.push(ChatMessage {
-            role: item.role,
-            content: item.content,
-            attachments,
-        });
-    }
-
-    let _ = ensure_workspace(data_dir, &agent.id);
-    let tool_session = ToolSession::new(
-        data_dir.clone(),
-        &agent.id,
-        policy,
-        state.path_locks.clone(),
-    )
-    .with_cancel(reservation.cancel_token.clone());
-    let toolkit = Arc::new(ToolRuntimeContext {
+    let flash_enabled = cfg.notifications.flash_enabled;
+    let sound_enabled = cfg.notifications.sound_enabled;
+    let hooks = Arc::new(DesktopRunnerHooks {
         app: app.clone(),
-        data_dir: data_dir.clone(),
-        db: state.db.clone(),
-        approvals: state.approvals.clone(),
+        registry: state.registry.clone(),
         presence: state.presence.clone(),
         conversation_id: conversation_id.to_string(),
         generation_id,
-        agent_id: agent.id.clone(),
-        agent_name: agent.name.clone(),
-        session: tool_session,
-        cancel: reservation.cancel_token.clone(),
-        session_write_allowed: Arc::new(AtomicBool::new(false)),
-        flash_enabled: cfg.notifications.flash_enabled,
-        sound_enabled: cfg.notifications.sound_enabled,
+        flash_enabled,
+        sound_enabled,
+        notice: Mutex::new(None),
     });
-
-    let request = ChatRequest {
-        base_url: cfg.provider.base_url.clone(),
-        model: cfg.provider.model.clone(),
+    let gate = Arc::new(DesktopApprovalGate {
+        app: app.clone(),
+        approvals: state.approvals.clone(),
+        presence: state.presence.clone(),
+        db: state.db.clone(),
+        conversation_id: conversation_id.to_string(),
+        generation_id,
+        cancel: reservation.cancel_token.clone(),
+        flash_enabled,
+        sound_enabled,
+    });
+    let prepared = runner::prepare_turn(runner::TurnInput {
+        data_dir,
+        db: &state.db,
+        conversation_id,
+        new_user_text,
+        attachment_blobs,
         api_key,
-        messages,
-        reasoning_effort: cfg.provider.reasoning_effort,
-        cancel: reservation.cancel_token,
-        tools: Some(ToolBridge(toolkit)),
-        engine: cfg.engine.clone(),
-    };
+        cancel: reservation.cancel_token.clone(),
+        path_locks: state.path_locks.clone(),
+        window_anchors: &state.window_anchors,
+        hooks,
+        approval_gate: gate,
+    })?;
+    let user_message = prepared.user_message.clone();
+    let trigger_memory = prepared.trigger_memory;
     Ok(PreparedGeneration {
         conversation_id: conversation_id.to_string(),
         generation_id,
-        request,
-        flash_enabled: cfg.notifications.flash_enabled,
-        sound_enabled: cfg.notifications.sound_enabled,
-        trigger_memory: new_user_text.is_some(),
+        turn: Some(prepared),
+        reservation: Some(guard),
+        flash_enabled,
+        sound_enabled,
+        trigger_memory,
         user_message,
     })
 }
@@ -1323,7 +1169,7 @@ fn spawn_generation(app: &AppHandle, prepared: PreparedGeneration) {
     });
 }
 
-fn apply_completion_notice(
+fn emit_completion_notice(
     app: &AppHandle,
     conversation_id: &str,
     total_unread: i64,
@@ -1346,244 +1192,114 @@ fn apply_completion_notice(
 }
 
 async fn run_generation_task(app: AppHandle, prepared: PreparedGeneration) {
-    let (db, registry, presence) = {
+    let (db, registry, presence, approvals) = {
         let state = app.state::<crate::AppState>();
         (
             state.db.clone(),
             state.registry.clone(),
             state.presence.clone(),
+            state.approvals.clone(),
         )
     };
     let PreparedGeneration {
         conversation_id,
         generation_id,
-        request,
+        turn,
+        mut reservation,
         flash_enabled,
         sound_enabled,
         trigger_memory,
         user_message: _,
     } = prepared;
+    let Some(turn) = turn else {
+        return;
+    };
 
     emit_stream(&app, StreamEvent::started(&conversation_id, generation_id));
 
-    let result = {
-        let mut forward = |event: EngineEvent| {
-            if registry.is_deleting(&conversation_id, generation_id) {
-                return;
-            }
-            match event {
-                EngineEvent::Thinking => {}
-                EngineEvent::Typing => {
-                    if registry.set_phase(&conversation_id, generation_id, GenerationPhase::Typing)
-                    {
-                        emit_stream(
-                            &app,
-                            StreamEvent::phase_changed(
-                                &conversation_id,
-                                generation_id,
-                                GenerationPhase::Typing,
-                            ),
-                        );
-                    }
-                }
-                EngineEvent::Delta(text) => {
-                    if registry.set_phase(&conversation_id, generation_id, GenerationPhase::Typing)
-                    {
-                        emit_stream(
-                            &app,
-                            StreamEvent::phase_changed(
-                                &conversation_id,
-                                generation_id,
-                                GenerationPhase::Typing,
-                            ),
-                        );
-                    }
-                    registry.append_partial(&conversation_id, generation_id, &text);
-                    emit_stream(
-                        &app,
-                        StreamEvent::delta(&conversation_id, generation_id, &text),
-                    );
-                }
-            }
-        };
-        let stream = stream_chat(request, &mut forward);
-        tokio::pin!(stream);
-        let delay = tokio::time::sleep(DEEP_THINKING_DELAY);
-        tokio::pin!(delay);
-        let mut deep_checked = false;
-        loop {
-            tokio::select! {
-                outcome = &mut stream => break outcome,
-                _ = &mut delay, if !deep_checked => {
-                    deep_checked = true;
-                    if registry.advance_to_deep_thinking(&conversation_id, generation_id) {
-                        emit_stream(
-                            &app,
-                            StreamEvent::phase_changed(
-                                &conversation_id,
-                                generation_id,
-                                GenerationPhase::DeepThinking,
-                            ),
-                        );
-                    }
-                }
-            }
-        }
+    let hooks = DesktopRunnerHooks {
+        app: app.clone(),
+        registry: registry.clone(),
+        presence,
+        conversation_id: conversation_id.clone(),
+        generation_id,
+        flash_enabled,
+        sound_enabled,
+        notice: Mutex::new(None),
     };
-
-    let removed = registry.finish(&conversation_id, generation_id);
-    app.state::<crate::AppState>()
-        .approvals
-        .deny_conversation(&conversation_id);
-    if removed.map(|entry| entry.deleting).unwrap_or(true) {
-        return;
+    let outcome = runner::run_turn(&db, turn, &hooks).await;
+    if let Some(guard) = reservation.as_mut() {
+        guard.disarm();
     }
+    approvals.deny_conversation(&conversation_id);
 
-    match result {
-        Ok(outcome) if outcome.cancelled => {
-            let content = outcome.content;
-            let saved = if content.is_empty() {
-                Ok(None)
+    match outcome.status {
+        runner::TurnStatus::Discarded => {}
+        runner::TurnStatus::Aborted => {
+            if let Some(err) = outcome.error {
+                emit_stream(
+                    &app,
+                    StreamEvent::failed(&conversation_id, generation_id, err, &outcome.content),
+                );
             } else {
-                db.add_assistant_message(&conversation_id, &content, false)
-                    .map(Some)
-                    .map_err(graceful)
-            };
-            match saved {
-                Ok(Some((message, conversation, total_unread))) => {
-                    let _ = db.attach_tool_calls_to_message(&conversation_id, message.id);
-                    emit_stream(
-                        &app,
-                        StreamEvent::aborted(
-                            &conversation_id,
-                            generation_id,
-                            Some(message.id),
-                            &content,
-                            Some(conversation.updated_at),
-                            Some(&conversation.last_message_preview),
-                            Some(conversation.unread_count),
-                            Some(total_unread),
-                        ),
-                    );
-                }
-                Ok(None) => {
-                    emit_stream(
-                        &app,
-                        StreamEvent::aborted(
-                            &conversation_id,
-                            generation_id,
-                            None,
-                            &content,
-                            None,
-                            None,
-                            None,
-                            None,
-                        ),
-                    );
-                }
-                Err(err) => {
-                    emit_stream(
-                        &app,
-                        StreamEvent::failed(&conversation_id, generation_id, err, &content),
-                    );
-                }
+                emit_stream(
+                    &app,
+                    StreamEvent::aborted(
+                        &conversation_id,
+                        generation_id,
+                        outcome.message_id,
+                        &outcome.content,
+                        outcome.updated_at,
+                        outcome.last_message_preview.as_deref(),
+                        outcome.unread_count,
+                        outcome.total_unread,
+                    ),
+                );
             }
         }
-        Ok(outcome) => {
-            let notice = presence
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .completion_notice(&conversation_id, flash_enabled, sound_enabled);
-            let saved = if outcome.content.is_empty() {
-                Ok(None)
-            } else {
-                db.add_assistant_message(
-                    &conversation_id,
-                    &outcome.content,
-                    notice.increment_unread,
-                )
-                .map(Some)
-                .map_err(graceful)
-            };
-            match saved {
-                Ok(saved) => {
-                    let (message_id, updated_at, preview, unread_count, total_unread) = match saved
-                    {
-                        Some((message, conversation, total_unread)) => {
-                            let _ = db.attach_tool_calls_to_message(&conversation_id, message.id);
-                            (
-                                Some(message.id),
-                                conversation.updated_at,
-                                conversation.last_message_preview,
-                                conversation.unread_count,
-                                total_unread,
-                            )
-                        }
-                        None => {
-                            let total_unread = db.total_unread_count().unwrap_or(0);
-                            let conversation = db.get_conversation(&conversation_id).ok().flatten();
-                            (
-                                None,
-                                conversation
-                                    .as_ref()
-                                    .map(|item| item.updated_at)
-                                    .unwrap_or_else(now_ms),
-                                conversation
-                                    .as_ref()
-                                    .map(|item| item.last_message_preview.clone())
-                                    .unwrap_or_default(),
-                                conversation
-                                    .as_ref()
-                                    .map(|item| item.unread_count)
-                                    .unwrap_or(0),
-                                total_unread,
-                            )
-                        }
-                    };
-                    emit_stream(
-                        &app,
-                        StreamEvent::completed(
-                            &conversation_id,
-                            generation_id,
-                            message_id,
-                            &outcome.content,
-                            updated_at,
-                            &preview,
-                            unread_count,
-                            total_unread,
-                        ),
-                    );
-                    apply_completion_notice(&app, &conversation_id, total_unread, notice);
-                    if trigger_memory {
-                        if let Some(assistant_id) = message_id {
-                            spawn_memory_extraction(
-                                app.clone(),
-                                conversation_id.clone(),
-                                assistant_id,
-                            );
-                        }
+        runner::TurnStatus::Completed => match outcome.error {
+            Some(err) => {
+                emit_stream(
+                    &app,
+                    StreamEvent::failed(&conversation_id, generation_id, err, &outcome.content),
+                );
+            }
+            None => {
+                let notice = hooks.take_notice();
+                let updated_at = outcome.updated_at.unwrap_or_else(now_ms);
+                let preview = outcome.last_message_preview.unwrap_or_default();
+                let unread_count = outcome.unread_count.unwrap_or(0);
+                let total_unread = outcome.total_unread.unwrap_or(0);
+                emit_stream(
+                    &app,
+                    StreamEvent::completed(
+                        &conversation_id,
+                        generation_id,
+                        outcome.message_id,
+                        &outcome.content,
+                        updated_at,
+                        &preview,
+                        unread_count,
+                        total_unread,
+                    ),
+                );
+                emit_completion_notice(&app, &conversation_id, total_unread, notice);
+                if trigger_memory {
+                    if let Some(assistant_id) = outcome.message_id {
+                        spawn_memory_extraction(app.clone(), conversation_id.clone(), assistant_id);
                     }
                 }
-                Err(err) => {
-                    emit_stream(
-                        &app,
-                        StreamEvent::failed(&conversation_id, generation_id, err, &outcome.content),
-                    );
-                }
             }
-        }
-        Err(failure) => {
-            if !failure.partial.is_empty() {
-                let _ = db.add_assistant_message(&conversation_id, &failure.partial, false);
-            }
+        },
+        runner::TurnStatus::Failed => {
+            let err = outcome.error.unwrap_or(ErrorGraceful {
+                message: "生成失败，请再试一次。".to_string(),
+                action: ErrorAction::Retry,
+                code: None,
+            });
             emit_stream(
                 &app,
-                StreamEvent::failed(
-                    &conversation_id,
-                    generation_id,
-                    failure.graceful,
-                    &failure.partial,
-                ),
+                StreamEvent::failed(&conversation_id, generation_id, err, &outcome.content),
             );
         }
     }
@@ -1591,106 +1307,35 @@ async fn run_generation_task(app: AppHandle, prepared: PreparedGeneration) {
 
 fn spawn_memory_extraction(app: AppHandle, conversation_id: String, assistant_message_id: i64) {
     tauri::async_runtime::spawn(async move {
-        run_memory_extraction(app, conversation_id, assistant_message_id).await;
+        let paths = AppPaths::resolve();
+        let data_dir = paths.data_dir.clone();
+        let db = {
+            let state = app.state::<crate::AppState>();
+            state.db.clone()
+        };
+        let api_key = match vault::load_api_key() {
+            Ok(Some(key)) if !key.trim().is_empty() => key,
+            _ => return,
+        };
+        let Some(revision) = runner::run_memory_extraction(
+            &data_dir,
+            &db,
+            &conversation_id,
+            assistant_message_id,
+            &api_key,
+        )
+        .await
+        else {
+            return;
+        };
+        let _ = app.emit(
+            MEMORY_UPDATED_EVENT,
+            MemoryUpdatedPayload {
+                conversation_id,
+                revision,
+            },
+        );
     });
-}
-
-async fn run_memory_extraction(app: AppHandle, conversation_id: String, assistant_message_id: i64) {
-    let paths = AppPaths::resolve();
-    let data_dir = paths.data_dir.clone();
-    let cfg = match load_config(&data_dir) {
-        Ok(cfg) => cfg,
-        Err(_) => return,
-    };
-    if !cfg.memory.auto_remember {
-        return;
-    }
-    let db = {
-        let state = app.state::<crate::AppState>();
-        state.db.clone()
-    };
-    let history = match db.messages(&conversation_id) {
-        Ok(items) => items,
-        Err(_) => return,
-    };
-    let last_user = match history.iter().rev().find(|item| item.role == "user") {
-        Some(item) => item,
-        None => return,
-    };
-    let revisions = db
-        .conversation_revisions(&conversation_id)
-        .unwrap_or_default();
-    let last_revision_message = revisions
-        .iter()
-        .map(|item| item.message_id)
-        .max()
-        .unwrap_or(0);
-    let rounds_since_last = history
-        .iter()
-        .filter(|item| item.role == "user" && item.id > last_revision_message)
-        .count();
-    if !should_extract(&last_user.content, rounds_since_last) {
-        return;
-    }
-    let conversation = match db.get_conversation(&conversation_id).ok().flatten() {
-        Some(item) => item,
-        None => return,
-    };
-    let doc = match memory::load_doc(&data_dir, &conversation.agent_id) {
-        Ok(doc) => doc,
-        Err(_) => return,
-    };
-    let markdown = doc.render();
-    let dialogue = history
-        .iter()
-        .rev()
-        .take(4)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .map(|item| {
-            let speaker = if item.role == "user" {
-                "用户"
-            } else {
-                "助手"
-            };
-            format!("{speaker}：{}", item.content)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let api_key = match vault::load_api_key() {
-        Ok(Some(key)) if !key.trim().is_empty() => key,
-        _ => return,
-    };
-    let Some(ops) = extract_ops(
-        &cfg.provider.base_url,
-        &cfg.provider.model,
-        &api_key,
-        &markdown,
-        &dialogue,
-    )
-    .await
-    else {
-        return;
-    };
-    let revision = match memory::apply_and_record(
-        &data_dir,
-        &db,
-        &conversation.agent_id,
-        &conversation_id,
-        assistant_message_id,
-        &ops,
-    ) {
-        Ok(Some(revision)) => revision,
-        _ => return,
-    };
-    let _ = app.emit(
-        MEMORY_UPDATED_EVENT,
-        MemoryUpdatedPayload {
-            conversation_id,
-            revision,
-        },
-    );
 }
 
 #[tauri::command]

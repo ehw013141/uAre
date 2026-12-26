@@ -4,14 +4,15 @@ pub mod client;
 pub mod memory_extractor;
 pub mod prompt;
 pub mod provider;
+pub mod runner;
 pub mod sanitizer;
 pub mod shell;
 pub mod tools;
 pub mod web;
 
 pub use budget::{
-    estimate_history_entry_tokens, estimate_text_tokens, resolve_window_anchor, WindowEntry,
-    WINDOW_LOW_WATER_RATIO,
+    estimate_history_entry_tokens, estimate_text_tokens, recent_user_indices,
+    resolve_window_anchor, WindowEntry, ACTIVE_IMAGE_USER_ROUNDS, WINDOW_LOW_WATER_RATIO,
 };
 pub use client::{
     stream_chat, ChatMessage, ChatRequest, EngineEvent, ErrorAction, ErrorGraceful,

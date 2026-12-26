@@ -184,15 +184,7 @@ fn effort_param(effort: ReasoningEffort) -> Option<&'static str> {
 }
 
 fn build_messages(messages: &[ChatMessage]) -> Vec<Value> {
-    let user_positions: Vec<usize> = messages
-        .iter()
-        .enumerate()
-        .filter(|(_, msg)| msg.role == "user")
-        .map(|(idx, _)| idx)
-        .collect();
-    let active_from = user_positions.len().saturating_sub(3);
-    let active_users: std::collections::HashSet<usize> =
-        user_positions[active_from..].iter().copied().collect();
+    let active_users = crate::budget::recent_user_indices(messages, |msg| msg.role == "user");
 
     messages
         .iter()
@@ -623,7 +615,10 @@ where
                         history_cap,
                     );
                     let retry_extra = if history_cap == Some(0) {
-                        fold_old_tool_outputs(&extra, KEEP_RECENT_TOOL_RESULTS)
+                        let folded = fold_old_tool_outputs(&extra, KEEP_RECENT_TOOL_RESULTS);
+                        turn_extra = folded.clone();
+                        retried_folded_tools = true;
+                        folded
                     } else {
                         turn_extra.clone()
                     };

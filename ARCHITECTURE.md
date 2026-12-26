@@ -48,7 +48,7 @@ apps/desktop             Tauri 2 + Vue 3 + TypeScript + Tailwind CSS
   src/                   首次唤醒卡片 / 极简单窗聊天（ChatShell 编排 + SidebarList + MessageStream + ToolActivityBar + ApprovalCard + SettingsDrawer + MemoryDrawer）
   src/composables/       useChatRuntime（全局流事件路由、未读与代次门禁）
   src/utils/             sound（Web Audio 轻提示音）
-  src-tauri/             lib.rs 启动、挂载与 `uare-asset` 只读协议（仅放行登记为图片的附件，返回 Content-Type 与长缓存头）/ runtime.rs 并发任务表、可见性状态机与进程内附件暂存队列 / tray.rs 托盘、热键、闪烁 / commands.rs IPC 命令
+  src-tauri/             lib.rs 启动、挂载与 `uare-asset` 只读协议（仅放行登记为图片的附件，返回 Content-Type 与长缓存头）/ runtime.rs 并发任务表、可见性状态机、审批登记与进程内附件暂存队列 / tray.rs 托盘、热键、闪烁 / commands.rs 纯 IPC 转发与桌面壳（`DesktopApprovalGate` + `DesktopRunnerHooks` + `ReservationGuard`，只负责事件发射、审批交互与注入凭据）
 crates/uare-storage      纯同步本地存储层（无网络与异步运行时依赖）
   paths.rs               %APPDATA%\uAre 与 portable.flag 双模式
   bootstrap.rs           rust-embed 首次启动幂等展开（缺失才补齐）
@@ -71,6 +71,7 @@ crates/uare-engine       纯 Rust 对话能力层（零 UI 依赖）
   client.rs              OpenAI 兼容流式 SSE（复用全局 reqwest::Client）、tools/tool_calls 多步循环（步数上限取自 `[engine]`）、只读工具波次并发（上限 4，写/删/命令为屏障，写回顺序确定）、110K 启发式滑窗与 400 超长砍半重试、旧工具结果折叠（保留最近 6 条原文）、3 轮确定性熔断、多模态装配与中文报错
   tools.rs               受控工具（list_dir/read_file/search_text/write_file/delete_file/run_shell/fetch_url/read_skill）、自身 Send+Sync 的异步 ToolSession（policy RwLock / hashes Mutex，阻塞 I/O 走 spawn_blocking）、路径内存写锁、SHA-256 防覆写与回收站删除抽象
   memory_extractor.rs    零成本门控与后台记忆抽取器
+  runner.rs              零 UI 依赖的会话编排层：prepare_turn / run_turn / run_memory_extraction、RunnerToolBridge（会话级写入授权、总是允许持久化、审计落库、删除不可免批）、ApprovalGate 与 RunnerHooks（PersistDecision）反转依赖、api_key 由调用方注入
 templates/default-kit    编译内嵌的官方底模（无隐私、无私人路径）
 ```
 
@@ -122,6 +123,7 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - **Phase 2B-2（TASK-UARE-008）**：`run_shell` 受控命令执行（仅全局可见、超时/取消强杀进程树、输出截断）、`fetch_url` 轻量网页正文抓取（SSRF 校验与逐跳重定向复检、2MB 上限）、`SKILL.md` 两段式渐进加载（系统提示仅列已启用技能索引 + `read_skill` 按需读全文）、「总是允许」持久化审批与恢复默认审批。
 - **Phase P1 性能优化（TASK-UARE-P1-PERF）**：Prompt Cache 冷热重排与内存滞回滑窗锚点（`window_anchors`，高水位 100% 触发、一次性回落至约 70% 低水位）、旧工具结果条件折叠（仅折叠第 6 条之前的 `role: "tool"`，保留 `tool_call_id` 配对）；LLM 共用 `OnceLock` 单例 `reqwest::Client`，`fetch_url` 以自定义 `Resolve` 在 DNS 解析层拦截非公网地址；`ToolSession` 异步化与只读波次并发；`send_message` 经 `SendAck.user_message` 增量返回落库用户消息，前端取消发送后整表重载与无谓 `switch_agent` 写盘。
 - **Phase P2-A（TASK-UARE-P2A）**：`uare-storage` 彻底剥离 `reqwest`/`tokio` 回归纯同步层，探针迁入 `uare-engine/src/provider.rs`；附件暂存迁入进程内存，新附件按 SHA-256 落 `data/attachments/blobs/{sha256}.{ext}` 去重（分叉零拷贝复用、删会话按引用计数清理、兼容旧版 `{conversation_id}/` 路径）；Tauri 注册 `uare-asset` 只读协议替代前端 Base64 预览；`file_audit_logs` 加 500 条滚动上限并移除审批前跨伙伴 24 小时查询；全仓 ASCII 安全 ID 校验收敛为 `uare_storage::is_safe_id`。
+- **Phase P2-B（TASK-UARE-P2B）**：会话编排下沉 `uare-engine::runner`（零 Tauri 依赖，`api_key` 由调用方注入），`commands.rs` 瘦身为纯 IPC 转发与桌面适配壳；最近 3 轮用户图片收敛为 `ACTIVE_IMAGE_USER_ROUNDS` 单一事实源；`client.rs` 400 重试折叠载荷同步写回收口；补齐脱离 Tauri 的引擎端到端集成测试。
 - **v0.2+**：记忆、技能、卡片等扩展，均须先过本宪法红线审查。
 
 ## 9. 变更纪律
@@ -131,6 +133,8 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - 每次改动以真实命令输出为准：`cargo fmt --check`、`cargo check`、`cargo test`、前端 `typecheck` / `build`、Tauri 本地验证。
 
 ## 10. 决策记录
+
+- Phase P2-B（TASK-UARE-P2B）：会话编排（准备轮次、流式驱动、工具审批、消息与工具调用落库、后台记忆抽取）从 `apps/desktop/src-tauri/src/commands.rs` 下沉至 `crates/uare-engine/src/runner.rs`，引擎不依赖 `tauri` 也不直接读取凭据（`api_key` 由调用方注入，端到端测试脱离本机凭据管理器）；以 `ApprovalGate`（异步返回 `(approval_id, ApprovalDecision)`）与 `RunnerHooks`（`is_deleting` / `on_phase` / `on_delta` / `on_tool_started` / `on_tool_finished` / `before_persist`）反转依赖，落库前由 `PersistDecision::{Discard, Persist { increment_unread }}` 决定去留（删除竞态零写入）；`RunnerToolBridge` 完整保留会话级写入授权、`AllowAlways` 持久化 `policy.toml`、`file_audit_logs` 与 `delete_file`/`run_shell` 不可免批语义；`budget.rs` 新增 `ACTIVE_IMAGE_USER_ROUNDS = 3` 与 `recent_user_indices`，`client.rs::build_messages` 与滑窗/图片装配共用该单一事实源；`client.rs` 400 重试在 `history_cap == Some(0)` 折叠 `retry_extra` 后同步写回 `turn_extra`，避免重复发送折叠载荷；桌面壳新增 `DesktopApprovalGate` / `DesktopRunnerHooks` 薄适配与 RAII `ReservationGuard` 托管生成位；引擎新增 4 条真实临时库 + 本地 Mock LLM 的端到端集成测试；未改依赖、前端、SQLite 表结构、IPC 契约与事件 payload。
 
 - Phase P2-A（TASK-UARE-P2A）：`uare-storage` 移除 `reqwest` 与 `tokio`，100% 纯同步本地能力层；`probe_provider` 与 `test_and_save_provider` 迁至 `uare-engine/src/provider.rs`（复用 `shared_llm_client()` + 10 秒 `tokio::time::timeout`，保留「仅 2xx 才保存凭据与 config.toml」铁律）；全仓唯一 `is_safe_id`（非空、≤64、ASCII 字母/数字/`-`/`_`），`skills.rs::safe_skill_name` 保持独立不收紧；附件暂存改进程内存 `AppState.staged_attachments`（FIFO 上限 16），发送时按内容哈希落 `data/attachments/blobs/{sha256}.{ext}` 去重，分叉对 blob 直接复用 `rel_path`、删会话按 `message_attachments` 引用计数归零才删物理文件，旧版 `{conversation_id}/` 路径保持只读、分叉拷贝与删除；`uare-asset` 自定义只读协议只放行 `kind == "image"` 的登记附件，返回准确 Content-Type 与 `Cache-Control: private, max-age=31536000, immutable`，`read_attachment_preview` 保留兼容但前端主路径不再调用；`file_audit_logs` 保留写入并在写入后按 rowid 滚动保留最近 500 条，`write_file` 审批前不再查跨伙伴 24 小时记录（`warning` 字段保留为 `None`）；`map_conversation` 仅在预览含换行或 Markdown 残留时回退清洗；未改任何 SQLite 表结构，未新增第三方 crate（SHA-256 复用工作区既有 `sha2`）。
 

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use crate::client::ChatMessage;
@@ -11,6 +13,21 @@ pub const KEEP_RECENT_TOOL_RESULTS: usize = 6;
 pub const FOLD_HEAD_CHARS: usize = 240;
 pub const FOLD_TAIL_CHARS: usize = 120;
 pub const WINDOW_LOW_WATER_RATIO: f64 = 0.70;
+/// 始终内联真实图片的用户消息轮数（唯一事实源）。
+pub const ACTIVE_IMAGE_USER_ROUNDS: usize = 3;
+
+/// 返回最后 `ACTIVE_IMAGE_USER_ROUNDS` 条用户消息在 `items` 中的索引集合。
+pub fn recent_user_indices<T>(items: &[T], is_user: impl Fn(&T) -> bool) -> HashSet<usize> {
+    let mut indices: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| is_user(item))
+        .map(|(idx, _)| idx)
+        .collect();
+    let active_from = indices.len().saturating_sub(ACTIVE_IMAGE_USER_ROUNDS);
+    indices.drain(..active_from);
+    indices.into_iter().collect()
+}
 
 pub fn estimate_text_tokens(text: &str) -> usize {
     let mut ascii = 0usize;
@@ -283,6 +300,27 @@ mod tests {
         assert_eq!(
             estimate_history_entry_tokens(content, 40, 0, true),
             estimate_text_tokens(content) + 40 + MESSAGE_FRAME_TOKENS
+        );
+    }
+
+    #[test]
+    fn recent_user_indices_keeps_last_three_user_messages() {
+        let roles = [
+            "user",
+            "assistant",
+            "user",
+            "assistant",
+            "user",
+            "assistant",
+            "user",
+        ];
+        let items: Vec<&str> = roles.to_vec();
+        let active = recent_user_indices(&items, |role| *role == "user");
+        assert_eq!(active.len(), ACTIVE_IMAGE_USER_ROUNDS);
+        assert_eq!(active, [2usize, 4, 6].into_iter().collect());
+        assert!(
+            recent_user_indices(&items[..2], |role| *role == "user")
+                == [0usize].into_iter().collect()
         );
     }
 
