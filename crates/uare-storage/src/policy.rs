@@ -6,7 +6,13 @@ use serde::{Deserialize, Serialize};
 use crate::workspace::{normalize_abs, path_within};
 use crate::{StorageError, Templates};
 
-const DEFAULT_POLICY_TEXT: &str = "scope = \"workspace\"\n\n[global_policy]\nlist_dir = \"auto\"\nread_file = \"auto\"\nsearch_text = \"auto\"\nwrite_file = \"ask\"\ndelete_file = \"ask\"\n";
+const DEFAULT_POLICY_TEXT: &str = "scope = \"workspace\"\nenabled_skills = []\n\n[global_policy]\nlist_dir = \"auto\"\nread_file = \"auto\"\nsearch_text = \"auto\"\nfetch_url = \"auto\"\nwrite_file = \"ask\"\ndelete_file = \"ask\"\nrun_shell = \"ask\"\n";
+
+pub const ASKABLE_TOOLS: [&str; 3] = ["write_file", "delete_file", "run_shell"];
+
+pub fn is_askable_tool(tool: &str) -> bool {
+    ASKABLE_TOOLS.contains(&tool)
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -29,8 +35,10 @@ pub struct GlobalPolicy {
     pub list_dir: ToolPolicyAction,
     pub read_file: ToolPolicyAction,
     pub search_text: ToolPolicyAction,
+    pub fetch_url: ToolPolicyAction,
     pub write_file: ToolPolicyAction,
     pub delete_file: ToolPolicyAction,
+    pub run_shell: ToolPolicyAction,
 }
 
 impl Default for GlobalPolicy {
@@ -39,9 +47,43 @@ impl Default for GlobalPolicy {
             list_dir: ToolPolicyAction::Auto,
             read_file: ToolPolicyAction::Auto,
             search_text: ToolPolicyAction::Auto,
+            fetch_url: ToolPolicyAction::Auto,
             write_file: ToolPolicyAction::Ask,
             delete_file: ToolPolicyAction::Ask,
+            run_shell: ToolPolicyAction::Ask,
         }
+    }
+}
+
+impl GlobalPolicy {
+    pub fn action_for(&self, tool: &str) -> ToolPolicyAction {
+        match tool {
+            "list_dir" => self.list_dir,
+            "read_file" => self.read_file,
+            "search_text" => self.search_text,
+            "fetch_url" => self.fetch_url,
+            "write_file" => self.write_file,
+            "delete_file" => self.delete_file,
+            "run_shell" => self.run_shell,
+            "read_skill" => ToolPolicyAction::Auto,
+            _ => ToolPolicyAction::Ask,
+        }
+    }
+
+    pub fn has_custom_approvals(&self) -> bool {
+        ASKABLE_TOOLS
+            .iter()
+            .any(|tool| self.action_for(tool) == ToolPolicyAction::Auto)
+    }
+
+    pub fn set_always(&mut self, tool: &str) -> bool {
+        match tool {
+            "write_file" => self.write_file = ToolPolicyAction::Auto,
+            "delete_file" => self.delete_file = ToolPolicyAction::Auto,
+            "run_shell" => self.run_shell = ToolPolicyAction::Auto,
+            _ => return false,
+        }
+        true
     }
 }
 
@@ -49,6 +91,7 @@ impl Default for GlobalPolicy {
 #[serde(default)]
 pub struct AgentPolicy {
     pub scope: PermissionScope,
+    pub enabled_skills: Vec<String>,
     pub global_policy: GlobalPolicy,
 }
 
@@ -56,19 +99,16 @@ impl AgentPolicy {
     pub fn action_for(&self, tool: &str) -> ToolPolicyAction {
         match self.scope {
             PermissionScope::Workspace => ToolPolicyAction::Auto,
-            PermissionScope::Global => match tool {
-                "list_dir" => self.global_policy.list_dir,
-                "read_file" => self.global_policy.read_file,
-                "search_text" => self.global_policy.search_text,
-                "write_file" => self.global_policy.write_file,
-                "delete_file" => self.global_policy.delete_file,
-                _ => ToolPolicyAction::Ask,
-            },
+            PermissionScope::Global => self.global_policy.action_for(tool),
         }
     }
 
     pub fn needs_approval(&self, tool: &str) -> bool {
         matches!(self.action_for(tool), ToolPolicyAction::Ask)
+    }
+
+    pub fn allows_skill(&self, name: &str) -> bool {
+        self.enabled_skills.iter().any(|item| item == name)
     }
 }
 
@@ -130,6 +170,43 @@ pub fn set_policy_scope(
     Ok(policy)
 }
 
+pub fn allow_tool_always(
+    data_dir: &Path,
+    agent_id: &str,
+    tool: &str,
+) -> Result<AgentPolicy, StorageError> {
+    if !is_askable_tool(tool) {
+        return Err(StorageError::InvalidConfig(
+            "这个操作不支持「总是允许」。".to_string(),
+        ));
+    }
+    let mut policy = load_policy(data_dir, agent_id)?;
+    policy.global_policy.set_always(tool);
+    save_policy(data_dir, agent_id, &policy)?;
+    Ok(policy)
+}
+
+pub fn reset_agent_policy_defaults(
+    data_dir: &Path,
+    agent_id: &str,
+) -> Result<AgentPolicy, StorageError> {
+    let mut policy = load_policy(data_dir, agent_id)?;
+    policy.global_policy = GlobalPolicy::default();
+    save_policy(data_dir, agent_id, &policy)?;
+    Ok(policy)
+}
+
+pub fn set_enabled_skills(
+    data_dir: &Path,
+    agent_id: &str,
+    enabled_skills: &[String],
+) -> Result<AgentPolicy, StorageError> {
+    let mut policy = load_policy(data_dir, agent_id)?;
+    policy.enabled_skills = enabled_skills.to_vec();
+    save_policy(data_dir, agent_id, &policy)?;
+    Ok(policy)
+}
+
 pub fn is_protected_data_path(data_dir: &Path, target: &Path) -> bool {
     let root = normalize_abs(data_dir);
     let workspaces = root.join(crate::workspace::WORKSPACES_DIR);
@@ -166,12 +243,39 @@ mod tests {
         assert_eq!(policy.global_policy.list_dir, ToolPolicyAction::Auto);
         assert_eq!(policy.global_policy.read_file, ToolPolicyAction::Auto);
         assert_eq!(policy.global_policy.search_text, ToolPolicyAction::Auto);
+        assert_eq!(policy.global_policy.fetch_url, ToolPolicyAction::Auto);
         assert_eq!(policy.global_policy.write_file, ToolPolicyAction::Ask);
         assert_eq!(policy.global_policy.delete_file, ToolPolicyAction::Ask);
+        assert_eq!(policy.global_policy.run_shell, ToolPolicyAction::Ask);
+        assert!(policy.enabled_skills.is_empty());
         assert!(!policy.needs_approval("read_file"));
         assert!(!policy.needs_approval("write_file"));
         assert!(!policy.needs_approval("delete_file"));
+        assert!(!policy.needs_approval("run_shell"));
+        assert!(!policy.needs_approval("fetch_url"));
+        assert!(!policy.needs_approval("read_skill"));
         assert_eq!(policy.action_for("write_file"), ToolPolicyAction::Auto);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_policy_file_defaults_new_fields() {
+        let dir = temp_dir("legacy");
+        let path = policy_path(&dir, "xiaoman");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "scope = \"global\"\n\n[global_policy]\nlist_dir = \"auto\"\nread_file = \"auto\"\nsearch_text = \"auto\"\nwrite_file = \"ask\"\ndelete_file = \"ask\"\n",
+        )
+        .unwrap();
+        let policy = load_policy(&dir, "xiaoman").unwrap();
+        assert_eq!(policy.scope, PermissionScope::Global);
+        assert_eq!(policy.global_policy.fetch_url, ToolPolicyAction::Auto);
+        assert_eq!(policy.global_policy.run_shell, ToolPolicyAction::Ask);
+        assert!(policy.enabled_skills.is_empty());
+        assert!(policy.needs_approval("run_shell"));
+        assert!(!policy.needs_approval("fetch_url"));
+        assert!(!policy.global_policy.has_custom_approvals());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -198,12 +302,44 @@ mod tests {
         let policy = set_policy_scope(&dir, "default", PermissionScope::Global).unwrap();
         assert_eq!(policy.scope, PermissionScope::Global);
         assert!(policy.needs_approval("write_file"));
+        assert!(policy.needs_approval("run_shell"));
         assert!(!policy.needs_approval("list_dir"));
         let reloaded = load_policy(&dir, "default").unwrap();
         assert_eq!(reloaded.scope, PermissionScope::Global);
         let back = set_policy_scope(&dir, "default", PermissionScope::Workspace).unwrap();
         assert_eq!(back.scope, PermissionScope::Workspace);
         assert!(!back.needs_approval("write_file"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allow_always_persists_auto_and_reset_restores_defaults() {
+        let dir = temp_dir("always");
+        set_policy_scope(&dir, "default", PermissionScope::Global).unwrap();
+        let skills = vec!["writer".to_string()];
+        set_enabled_skills(&dir, "default", &skills).unwrap();
+        assert!(allow_tool_always(&dir, "default", "read_file").is_err());
+        let updated = allow_tool_always(&dir, "xiaoman", "run_shell").unwrap();
+        assert_eq!(updated.global_policy.run_shell, ToolPolicyAction::Auto);
+        let reloaded = load_policy(&dir, "xiaoman").unwrap();
+        assert_eq!(reloaded.global_policy.run_shell, ToolPolicyAction::Auto);
+        assert!(reloaded.global_policy.has_custom_approvals());
+        assert!(!reloaded.needs_approval("run_shell"));
+        let text = fs::read_to_string(policy_path(&dir, "xiaoman")).unwrap();
+        assert!(text.contains("run_shell = \"auto\""));
+
+        let updated = allow_tool_always(&dir, "default", "write_file").unwrap();
+        assert_eq!(updated.global_policy.write_file, ToolPolicyAction::Auto);
+        assert_eq!(updated.enabled_skills, skills);
+        let reset = reset_agent_policy_defaults(&dir, "default").unwrap();
+        assert_eq!(reset.scope, PermissionScope::Global);
+        assert_eq!(reset.enabled_skills, skills);
+        assert_eq!(reset.global_policy, GlobalPolicy::default());
+        assert!(reset.needs_approval("write_file"));
+        let reloaded = load_policy(&dir, "default").unwrap();
+        assert_eq!(reloaded.global_policy.write_file, ToolPolicyAction::Ask);
+        assert_eq!(reloaded.global_policy.run_shell, ToolPolicyAction::Ask);
+        assert_eq!(reloaded.enabled_skills, skills);
         let _ = fs::remove_dir_all(&dir);
     }
 

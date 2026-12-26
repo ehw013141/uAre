@@ -139,7 +139,7 @@ export type GenerationPhase = "thinking" | "deep_thinking" | "typing";
 
 export type PermissionScope = "workspace" | "global";
 
-export type ApprovalDecision = "allow_once" | "allow_session_write" | "deny";
+export type ApprovalDecision = "allow_once" | "allow_session_write" | "allow_always" | "deny";
 
 export interface ToolEventPayload {
   call_id: string;
@@ -180,6 +180,13 @@ export interface PendingApproval {
 export interface AgentPolicyView {
   scope: PermissionScope;
   workspace_path: string;
+  enabled_skills: string[];
+  has_custom_approvals: boolean;
+}
+
+export interface SkillMeta {
+  name: string;
+  description: string;
 }
 
 export type StreamEventKind =
@@ -322,6 +329,12 @@ export const api = {
   setAgentScope: (agentId: string, scope: PermissionScope) =>
     invoke<AgentPolicyView>("set_agent_scope", { agentId, scope }),
   openAgentWorkspace: (agentId: string) => invoke<string>("open_agent_workspace", { agentId }),
+  resetAgentPolicyDefaults: (agentId: string) =>
+    invoke<AgentPolicyView>("reset_agent_policy_defaults", { agentId }),
+  listAvailableSkills: () => invoke<SkillMeta[]>("list_available_skills"),
+  setAgentSkills: (agentId: string, enabledSkills: string[]) =>
+    invoke<AgentPolicyView>("set_agent_skills", { agentId, enabledSkills }),
+  openSkillsDir: () => invoke<string>("open_skills_dir"),
 };
 
 export function errorText(err: unknown): string {

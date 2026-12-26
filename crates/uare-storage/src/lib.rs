@@ -6,6 +6,7 @@ pub mod db;
 pub mod memory;
 pub mod paths;
 pub mod policy;
+pub mod skills;
 pub mod vault;
 pub mod workspace;
 

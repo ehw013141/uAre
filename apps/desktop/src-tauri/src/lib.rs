@@ -117,6 +117,10 @@ pub fn run() {
             commands::get_pending_approvals,
             commands::get_agent_policy,
             commands::set_agent_scope,
+            commands::reset_agent_policy_defaults,
+            commands::list_available_skills,
+            commands::set_agent_skills,
+            commands::open_skills_dir,
             commands::open_agent_workspace
         ])
         .run(tauri::generate_context!())

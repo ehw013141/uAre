@@ -1,8 +1,11 @@
 scope = "workspace"
+enabled_skills = []
 
 [global_policy]
 list_dir = "auto"
 read_file = "auto"
 search_text = "auto"
+fetch_url = "auto"
 write_file = "ask"
 delete_file = "ask"
+run_shell = "ask"

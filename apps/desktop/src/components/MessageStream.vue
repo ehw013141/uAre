@@ -149,7 +149,7 @@ defineExpose({ scrollToBottom });
           class="bubble-actions"
         >
           <button type="button" class="bubble-action" @click="copyBubble(message.content)">复制</button>
-          <button type="button" class="bubble-action" @click="emit('fork', message.messageId as number)">从此分叉</button>
+          <button type="button" class="bubble-action" @click="emit('fork', message.messageId as number)">创建分支</button>
         </div>
         <template v-if="message.role === 'assistant'">
           <span
@@ -206,7 +206,7 @@ defineExpose({ scrollToBottom });
           class="bubble-actions"
         >
           <button type="button" class="bubble-action" @click="copyBubble(message.content)">复制</button>
-          <button type="button" class="bubble-action" @click="emit('fork', message.messageId as number)">从此分叉</button>
+          <button type="button" class="bubble-action" @click="emit('fork', message.messageId as number)">创建分支</button>
         </div>
       </div>
       <div

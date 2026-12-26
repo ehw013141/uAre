@@ -12,9 +12,13 @@ const emit = defineEmits<{
 }>();
 
 const isDelete = computed(() => props.approval.tool_name === "delete_file");
-const title = computed(() =>
-  isDelete.value ? `${props.agentName}想删除` : `${props.agentName}${props.approval.summary}`,
-);
+const isShell = computed(() => props.approval.tool_name === "run_shell");
+const isDanger = computed(() => isDelete.value || isShell.value);
+const title = computed(() => {
+  if (isShell.value) return `${props.agentName}想执行一条命令`;
+  if (isDelete.value) return `${props.agentName}想删除`;
+  return `${props.agentName}${props.approval.summary}`;
+});
 const diff = computed(() => {
   const text = props.approval.diff_preview ?? "";
   if (!text) return [];
@@ -22,6 +26,7 @@ const diff = computed(() => {
 });
 
 function diffClass(line: string): string {
+  if (isShell.value) return "text-ink";
   if (line.startsWith("+")) return "diff-add";
   if (line.startsWith("-")) return "diff-del";
   return "text-muted";
@@ -31,7 +36,7 @@ function diffClass(line: string): string {
 <template>
   <div
     class="ml-[38px] max-w-[78%] overflow-hidden rounded-[var(--radius-md)] border bg-white text-[13px] shadow-[0_1px_2px_rgba(16,24,40,0.06)]"
-    :class="isDelete ? 'border-[#FCA5A5]' : 'border-line'"
+    :class="isDanger ? 'border-[#FCA5A5]' : 'border-line'"
   >
     <div
       v-if="approval.warning"
@@ -40,7 +45,7 @@ function diffClass(line: string): string {
       {{ approval.warning }}
     </div>
     <div
-      v-if="isDelete"
+      v-if="isDanger"
       class="flex items-center gap-1.5 border-b border-[#FEE2E2] bg-[#FEF2F2] px-3 py-2 text-[13px] font-medium text-[#B91C1C]"
     >
       <span class="shrink-0">!</span>
@@ -52,6 +57,12 @@ function diffClass(line: string): string {
     <div v-if="isDelete" class="px-3 py-2 text-[12px] leading-relaxed text-muted">
       <p class="break-all text-ink">{{ approval.target_path }}</p>
       <p class="mt-1">将移入系统回收站，可随时恢复。</p>
+    </div>
+    <div v-if="isShell" class="px-3 py-2 text-[12px] leading-relaxed text-muted">
+      <p class="text-[#B91C1C]">这条命令会在你的电脑上直接运行，请先看清楚。</p>
+      <p class="mt-1.5">执行目录</p>
+      <p class="break-all text-ink">{{ approval.target_path }}</p>
+      <p class="mt-1.5">要执行的命令</p>
     </div>
     <div
       v-if="diff.length > 0"
@@ -75,12 +86,19 @@ function diffClass(line: string): string {
         拒绝
       </button>
       <button
-        v-if="!isDelete"
+        v-if="!isDanger"
         type="button"
         class="rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1 text-[12px] text-ink transition-colors hover:bg-canvas"
         @click="emit('resolve', 'allow_session_write')"
       >
         本轮允许改文件
+      </button>
+      <button
+        type="button"
+        class="rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1 text-[12px] text-ink transition-colors hover:bg-canvas"
+        @click="emit('resolve', 'allow_always')"
+      >
+        总是允许
       </button>
       <button
         type="button"

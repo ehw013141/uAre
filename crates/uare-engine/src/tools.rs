@@ -2,17 +2,21 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 
-use uare_storage::policy::{is_protected_data_path, AgentPolicy};
+use uare_storage::policy::{is_protected_data_path, AgentPolicy, PermissionScope};
+use uare_storage::skills::{self, MAX_SKILL_READ_CHARS};
 use uare_storage::workspace::{
     compare_key, display_path, ensure_workspace, resolve_tool_path, strip_verbatim,
 };
 
 use crate::client::ToolExecutionResult;
+use crate::{shell, web};
 
 pub const MAX_LIST_DEPTH: usize = 2;
 pub const MAX_LIST_ENTRIES: usize = 200;
@@ -27,8 +31,12 @@ const IGNORED_DIRS: [&str; 3] = [".git", "node_modules", "target"];
 pub enum ApprovalDecision {
     AllowOnce,
     AllowSessionWrite,
+    AllowAlways,
     Deny,
 }
+
+const SHELL_WORKSPACE_DENIED: &str =
+    "当前处于专属空间模式，请先在设置中开启「全局可见」后再执行命令。";
 
 #[derive(Default)]
 pub struct PathLocks {
@@ -165,6 +173,50 @@ pub fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "run_shell",
+                "description": "在电脑上执行一条命令并返回输出。需要先在设置中开启「全局可见」。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string", "description": "要执行的命令"},
+                        "cwd": {"type": "string", "description": "执行目录，可省略，默认在专属空间里"},
+                        "timeout_secs": {"type": "integer", "description": "最多允许执行多少秒，默认 30，最多 120"}
+                    },
+                    "required": ["command"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "fetch_url",
+                "description": "打开一个公开网页并读取其中的正文内容。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "要查看的网页地址，需要以 http:// 或 https:// 开头"}
+                    },
+                    "required": ["url"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_skill",
+                "description": "查阅当前伙伴已启用的一项技能的完整说明。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "技能名字"}
+                    },
+                    "required": ["name"]
+                }
+            }
+        }),
     ]
 }
 
@@ -205,6 +257,7 @@ struct Success {
 struct Failure {
     denied: bool,
     message: String,
+    summary: Option<String>,
 }
 
 impl Failure {
@@ -212,6 +265,15 @@ impl Failure {
         Self {
             denied: false,
             message,
+            summary: None,
+        }
+    }
+
+    fn failed_with(summary: String, message: String) -> Self {
+        Self {
+            denied: false,
+            message,
+            summary: Some(summary),
         }
     }
 
@@ -219,8 +281,16 @@ impl Failure {
         Self {
             denied: true,
             message: message.to_string(),
+            summary: None,
         }
     }
+}
+
+fn cap_chars(text: &str, max: usize) -> (String, bool) {
+    if text.chars().count() <= max {
+        return (text.to_string(), false);
+    }
+    (text.chars().take(max).collect(), true)
 }
 
 struct DiffOut {
@@ -334,6 +404,7 @@ pub struct ToolSession {
     hashes: HashMap<String, String>,
     locks: Arc<PathLocks>,
     trasher: Arc<dyn FileTrasher>,
+    cancel: Option<CancellationToken>,
 }
 
 impl ToolSession {
@@ -350,12 +421,33 @@ impl ToolSession {
             hashes: HashMap::new(),
             locks,
             trasher: Arc::new(SystemTrasher),
+            cancel: None,
         }
     }
 
     pub fn with_trasher(mut self, trasher: Arc<dyn FileTrasher>) -> Self {
         self.trasher = trasher;
         self
+    }
+
+    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    pub fn allow_always(&mut self, tool: &str) -> bool {
+        self.policy.global_policy.set_always(tool)
+    }
+
+    fn resolve_cwd(&self, args: &Value) -> Result<PathBuf, String> {
+        ensure_workspace(&self.data_dir, &self.agent_id).map_err(|err| err.to_string())?;
+        let raw = non_empty_arg(args, "cwd").unwrap_or_else(|| ".".to_string());
+        let path = resolve_tool_path(&self.data_dir, &self.agent_id, self.policy.scope, &raw)
+            .map_err(|err| err.to_string())?;
+        if !path.is_dir() {
+            return Err("执行目录不存在，请检查后再试。".to_string());
+        }
+        Ok(path)
     }
 
     pub fn policy(&self) -> &AgentPolicy {
@@ -482,6 +574,44 @@ impl ToolSession {
                 }
                 planned.needs_approval = self.policy.needs_approval(name);
             }
+            "run_shell" => {
+                if self.policy.scope != PermissionScope::Global {
+                    planned.blocked = Some(SHELL_WORKSPACE_DENIED.to_string());
+                    return planned;
+                }
+                let Some(command) = non_empty_arg(args, "command") else {
+                    planned.blocked = Some("请提供要执行的命令。".to_string());
+                    return planned;
+                };
+                match self.resolve_cwd(args) {
+                    Ok(cwd) => {
+                        planned.target_path = display_path(&cwd);
+                        planned.needs_approval = self.policy.needs_approval("run_shell");
+                        planned.diff_preview = Some(command);
+                    }
+                    Err(err) => planned.blocked = Some(err),
+                }
+            }
+            "fetch_url" => {
+                let Some(raw) = non_empty_arg(args, "url") else {
+                    planned.blocked = Some("请提供要查看的网页地址。".to_string());
+                    return planned;
+                };
+                match web::validate_url(&raw) {
+                    Ok(url) => {
+                        planned.target_path = url.to_string();
+                        planned.needs_approval = self.policy.needs_approval("fetch_url");
+                    }
+                    Err(err) => planned.blocked = Some(err),
+                }
+            }
+            "read_skill" => match non_empty_arg(args, "name") {
+                Some(name) => {
+                    planned.target_path = name;
+                    planned.needs_approval = false;
+                }
+                None => planned.blocked = Some("请提供要查阅的技能名字。".to_string()),
+            },
             _ => planned.blocked = Some(format!("没有这个工具：{name}")),
         }
         planned
@@ -494,6 +624,9 @@ impl ToolSession {
             "search_text" => self.exec_search_text(args),
             "write_file" => self.exec_write_file(args),
             "delete_file" => self.exec_delete_file(args),
+            "run_shell" => self.exec_run_shell(args),
+            "fetch_url" => self.exec_fetch_url(args),
+            "read_skill" => self.exec_read_skill(args),
             _ => Err(Failure::failed(format!("没有这个工具：{name}"))),
         };
         match outcome {
@@ -514,7 +647,7 @@ impl ToolSession {
                 } else {
                     "failed".to_string()
                 },
-                summary: failure.message.clone(),
+                summary: failure.summary.unwrap_or_else(|| failure.message.clone()),
                 detail_text: None,
                 content: failure.message,
                 audit: None,
@@ -786,6 +919,101 @@ impl ToolSession {
                 file_path: key,
                 diff_summary: "已移入回收站".to_string(),
             }),
+        })
+    }
+
+    fn exec_run_shell(&self, args: &Value) -> Result<Success, Failure> {
+        if self.policy.scope != PermissionScope::Global {
+            return Err(Failure::denied(SHELL_WORKSPACE_DENIED));
+        }
+        let command = non_empty_arg(args, "command")
+            .ok_or_else(|| Failure::failed("请提供要执行的命令。".to_string()))?;
+        let cwd = self.resolve_cwd(args).map_err(Failure::failed)?;
+        let timeout_secs = int_arg(args, "timeout_secs")
+            .unwrap_or(shell::DEFAULT_TIMEOUT_SECS as i64)
+            .clamp(1, shell::MAX_TIMEOUT_SECS as i64) as u64;
+        let cancel = self.cancel.clone().unwrap_or_default();
+        let outcome =
+            shell::run_shell_command(&command, &cwd, Duration::from_secs(timeout_secs), &cancel)
+                .map_err(Failure::failed)?;
+        let cwd_text = display_path(&cwd);
+        let (body, chopped) = cap_chars(&outcome.output, shell::MAX_OUTPUT_CHARS);
+        let mut content = format!(
+            "命令：{command}\n目录：{cwd_text}\n退出码：{}\n",
+            outcome.exit_code
+        );
+        if outcome.timed_out {
+            content.push_str(&format!("执行超时（超过 {timeout_secs} 秒），已终止。\n"));
+        }
+        if outcome.cancelled {
+            content.push_str("已按用户要求停止，命令已终止。\n");
+        }
+        if body.is_empty() {
+            content.push_str("（没有输出）");
+        } else {
+            content.push_str(&body);
+        }
+        if chopped || outcome.truncated {
+            content.push_str("\n（输出过长，已截断）");
+        }
+        if outcome.cancelled {
+            return Err(Failure::failed_with("已停止执行命令".to_string(), content));
+        }
+        if outcome.timed_out {
+            return Err(Failure::failed_with(
+                "命令执行超时，已终止".to_string(),
+                content,
+            ));
+        }
+        if outcome.exit_code != 0 {
+            let summary = format!("命令执行失败（退出码 {}）", outcome.exit_code);
+            return Err(Failure::failed_with(summary, content));
+        }
+        Ok(Success {
+            target_path: cwd_text,
+            summary: "已执行命令".to_string(),
+            detail: Some(body),
+            content,
+            audit: None,
+        })
+    }
+
+    fn exec_fetch_url(&self, args: &Value) -> Result<Success, Failure> {
+        let raw = non_empty_arg(args, "url")
+            .ok_or_else(|| Failure::failed("请提供要查看的网页地址。".to_string()))?;
+        let page = web::fetch_url(&raw, self.cancel.as_ref()).map_err(Failure::failed)?;
+        let summary = format!("已查看网页 {}", page.host);
+        let content = format!("网页：{}\n\n{}", page.url, page.text);
+        Ok(Success {
+            target_path: page.url,
+            summary,
+            detail: Some(page.text),
+            content,
+            audit: None,
+        })
+    }
+
+    fn exec_read_skill(&self, args: &Value) -> Result<Success, Failure> {
+        let name = non_empty_arg(args, "name")
+            .ok_or_else(|| Failure::failed("请提供要查阅的技能名字。".to_string()))?;
+        if !self.policy.allows_skill(&name) {
+            return Err(Failure::denied(
+                "这个技能还没有启用，不能在当前对话里查阅。",
+            ));
+        }
+        let full = skills::read_skill(&self.data_dir, &name)
+            .map_err(|err| Failure::failed(err.to_string()))?;
+        let (text, truncated) = cap_chars(&full, MAX_SKILL_READ_CHARS);
+        let mut content = format!("技能：{name}\n\n{text}");
+        if truncated {
+            content.push_str("\n（内容过长，已截断）");
+        }
+        Ok(Success {
+            target_path: name.clone(),
+            summary: format!("已查阅技能 {name}"),
+            detail: Some(text),
+            content,
+            audit: None,
         })
     }
 }
@@ -1203,9 +1431,10 @@ mod tests {
             list_dir: ToolPolicyAction::Auto,
             read_file: ToolPolicyAction::Auto,
             search_text: ToolPolicyAction::Auto,
-            write_file: ToolPolicyAction::Auto,
-            delete_file: ToolPolicyAction::Auto,
+            ..uare_storage::policy::GlobalPolicy::default()
         };
+        policy.global_policy.write_file = ToolPolicyAction::Auto;
+        policy.global_policy.delete_file = ToolPolicyAction::Auto;
         let trasher = RecordingTrasher::new();
         let mut tool =
             ToolSession::new(data.clone(), "xiaoman", policy, Arc::new(PathLocks::new()))
@@ -1234,6 +1463,79 @@ mod tests {
             fs::read_to_string(data.join("config.toml")).unwrap(),
             "keep"
         );
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn read_skill_only_reads_enabled_skills() {
+        let data = temp_data_dir("skills");
+        ensure_workspace(&data, "xiaoman").unwrap();
+        let folder = data.join("skills").join("writer");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("SKILL.md"),
+            "---\nname: writer\ndescription: 写作助手\n---\n正文内容\n",
+        )
+        .unwrap();
+        let mut policy = AgentPolicy::default();
+        policy.enabled_skills = vec!["writer".to_string()];
+        let mut tool = session(&data, policy);
+
+        let ok = tool.execute("read_skill", &json!({"name": "writer"}));
+        assert_eq!(ok.status, "ok");
+        assert!(ok.content.contains("正文内容"));
+        assert_eq!(ok.summary, "已查阅技能 writer");
+
+        let disabled = tool.execute("read_skill", &json!({"name": "other"}));
+        assert_eq!(disabled.status, "denied");
+        assert!(disabled.content.contains("没有启用"));
+        let escape = tool.execute("read_skill", &json!({"name": "../writer"}));
+        assert_eq!(escape.status, "denied");
+        let missing = tool.execute("read_skill", &json!({}));
+        assert_eq!(missing.status, "failed");
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn workspace_scope_hard_rejects_run_shell_before_approval() {
+        let data = temp_data_dir("shellws");
+        let mut tool = session(&data, AgentPolicy::default());
+        let plan = tool.plan("run_shell", &json!({"command": "Write-Output hi"}));
+        assert!(plan.blocked.as_deref().unwrap_or("").contains("全局可见"));
+        assert!(!plan.needs_approval);
+        let result = tool.execute("run_shell", &json!({"command": "Write-Output hi"}));
+        assert_eq!(result.status, "denied");
+        assert!(result.content.contains("当前处于专属空间模式"));
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn global_run_shell_requires_approval_until_allow_always() {
+        let data = temp_data_dir("shellglobal");
+        let mut policy = AgentPolicy::default();
+        policy.scope = PermissionScope::Global;
+        let mut tool = session(&data, policy);
+        let plan = tool.plan("run_shell", &json!({"command": "Write-Output hi"}));
+        assert!(plan.blocked.is_none());
+        assert!(plan.needs_approval);
+        assert_eq!(plan.diff_preview.as_deref(), Some("Write-Output hi"));
+        assert!(tool.allow_always("run_shell"));
+        let plan = tool.plan("run_shell", &json!({"command": "Write-Output hi"}));
+        assert!(!plan.needs_approval);
+        assert!(!tool.allow_always("read_file"));
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn fetch_url_plan_rejects_non_http_schemes() {
+        let data = temp_data_dir("fetchplan");
+        let tool = session(&data, AgentPolicy::default());
+        let bad = tool.plan("fetch_url", &json!({"url": "file:///C:/Windows/win.ini"}));
+        assert!(bad.blocked.is_some());
+        let good = tool.plan("fetch_url", &json!({"url": "https://example.com/a"}));
+        assert!(good.blocked.is_none());
+        assert!(!good.needs_approval);
+        assert_eq!(good.target_path, "https://example.com/a");
         let _ = fs::remove_dir_all(&data);
     }
 }

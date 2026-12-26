@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -499,13 +500,34 @@ pub fn normalize_decision(tool_name: &str, decision: ApprovalDecision) -> Approv
     if decision == ApprovalDecision::AllowSessionWrite && tool_name != SESSION_WRITE_TOOL {
         return ApprovalDecision::AllowOnce;
     }
+    if decision == ApprovalDecision::AllowAlways
+        && !uare_storage::policy::is_askable_tool(tool_name)
+    {
+        return ApprovalDecision::AllowOnce;
+    }
     decision
+}
+
+pub fn persist_allow_always(
+    data_dir: &Path,
+    agent_id: &str,
+    tool_name: &str,
+) -> Result<bool, String> {
+    if !uare_storage::policy::is_askable_tool(tool_name) {
+        return Ok(false);
+    }
+    uare_storage::policy::allow_tool_always(data_dir, agent_id, tool_name)
+        .map(|_| true)
+        .map_err(|err| err.to_string())
 }
 
 fn approval_summary(tool_name: &str, target_path: &str) -> String {
     match tool_name {
         "write_file" => format!("想修改 {target_path}"),
         "delete_file" => format!("想删除 {target_path}"),
+        "run_shell" => format!("想在 {target_path} 执行命令"),
+        "fetch_url" => format!("想查看网页 {target_path}"),
+        "read_skill" => format!("想查阅技能 {target_path}"),
         _ => format!("想访问 {target_path}"),
     }
 }
@@ -880,5 +902,58 @@ mod tests {
         assert_eq!(decision, ApprovalDecision::Deny);
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(registry.discard(&view.approval_id));
+    }
+
+    #[tokio::test]
+    async fn allow_always_wakes_waiter_and_persists_policy_auto() {
+        let registry = ApprovalRegistry::new();
+        let (view, rx) = registry.register(
+            "conv-a",
+            9,
+            "run_shell",
+            "D:/notes",
+            Some("Get-ChildItem".to_string()),
+            None,
+        );
+        assert_eq!(view.summary, "想在 D:/notes 执行命令");
+        assert_eq!(
+            normalize_decision("run_shell", ApprovalDecision::AllowAlways),
+            ApprovalDecision::AllowAlways
+        );
+        assert_eq!(
+            normalize_decision("read_file", ApprovalDecision::AllowAlways),
+            ApprovalDecision::AllowOnce
+        );
+        assert!(registry.resolve(&view.approval_id, ApprovalDecision::AllowAlways));
+        let decision = await_approval(rx, CancellationToken::new(), APPROVAL_TIMEOUT).await;
+        assert_eq!(decision, ApprovalDecision::AllowAlways);
+
+        let data_dir = std::env::temp_dir().join(format!(
+            "uare-runtime-always-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        std::fs::create_dir_all(data_dir.join("agents/xiaoman")).unwrap();
+        uare_storage::policy::save_policy(
+            &data_dir,
+            "xiaoman",
+            &uare_storage::policy::AgentPolicy::default(),
+        )
+        .unwrap();
+        assert!(!persist_allow_always(&data_dir, "xiaoman", "read_file").unwrap());
+        assert!(persist_allow_always(&data_dir, "xiaoman", "run_shell").unwrap());
+        let text = std::fs::read_to_string(data_dir.join("agents/xiaoman/policy.toml")).unwrap();
+        assert!(text.contains("run_shell = \"auto\""));
+        let reloaded = uare_storage::policy::load_policy(&data_dir, "xiaoman").unwrap();
+        assert_eq!(
+            reloaded.global_policy.run_shell,
+            uare_storage::policy::ToolPolicyAction::Auto
+        );
+        assert_eq!(
+            reloaded.global_policy.write_file,
+            uare_storage::policy::ToolPolicyAction::Ask
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

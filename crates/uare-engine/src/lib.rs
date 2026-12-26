@@ -4,7 +4,9 @@ pub mod client;
 pub mod memory_extractor;
 pub mod prompt;
 pub mod sanitizer;
+pub mod shell;
 pub mod tools;
+pub mod web;
 
 pub use client::{
     stream_chat, ChatMessage, ChatRequest, EngineEvent, ErrorAction, ErrorGraceful,

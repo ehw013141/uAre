@@ -352,6 +352,13 @@ body.resizing-composer * {
   transition: color 0.15s ease, background-color 0.15s ease;
 }
 
+.skill-desc {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
 .fork-origin:hover {
   color: var(--color-ink);
   background: var(--surface-hover);

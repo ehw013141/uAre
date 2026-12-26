@@ -37,7 +37,41 @@ fn permission_section(data_dir: &Path, agent_id: &str) -> String {
             "全局可见（可以查看电脑上的文件，修改或删除前会请用户确认）"
         }
     };
-    format!("# 文件权限\n\n当前权限模式：{mode_text}\n专属工作区：{workspace_text}")
+    let shell_hint = match policy.scope {
+        uare_storage::policy::PermissionScope::Workspace => {
+            "在专属空间模式下不能执行命令（run_shell）。"
+        }
+        uare_storage::policy::PermissionScope::Global => {
+            "执行命令和修改文件前会请用户确认，除非用户已选择「总是允许」。"
+        }
+    };
+    format!("# 文件权限\n\n当前权限模式：{mode_text}\n专属工作区：{workspace_text}\n{shell_hint}")
+}
+
+fn skills_section(data_dir: &Path, agent_id: &str) -> Option<String> {
+    let policy = uare_storage::policy::load_policy(data_dir, agent_id).ok()?;
+    if policy.enabled_skills.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = uare_storage::skills::list_skills(data_dir)
+        .into_iter()
+        .filter(|skill| policy.allows_skill(&skill.name))
+        .filter_map(|skill| {
+            let name = skill.name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let description = skill.description.replace('\n', " ");
+            Some(format!("- {name}: {}", description.trim()))
+        })
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "# 已启用的技能\n\n下面只是技能目录。需要用到哪项技能时，先用 read_skill 读取它的完整说明，再照着做，不要凭空猜测。\n\n{}",
+        lines.join("\n")
+    ))
 }
 
 pub fn build_system_prompt(
@@ -85,6 +119,9 @@ pub fn build_system_prompt(
     };
     sections.push(format!("当前运行在 uAre 桌面端，底层模型为：{model_name}"));
     sections.push(permission_section(data_dir, agent_id));
+    if let Some(skills) = skills_section(data_dir, agent_id) {
+        sections.push(skills);
+    }
 
     Ok(sections.join("\n\n---\n\n"))
 }
@@ -195,6 +232,37 @@ mod tests {
         let prompt = build_system_prompt(&dir, "default", true, 5, "deepseek-chat").unwrap();
         assert!(prompt.contains("当前权限模式：全局可见"));
         assert!(prompt.ends_with("专属工作区：") || prompt.contains("专属工作区："));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skills_are_listed_as_index_without_full_body() {
+        let dir = temp_dir("skills");
+        let folder = dir.join("skills/writer");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("SKILL.md"),
+            "---\nname: writer\ndescription: 把草稿改顺\n---\n这是技能全文正文 SECRET_BODY\n",
+        )
+        .unwrap();
+        let other = dir.join("skills/disabled");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(
+            other.join("SKILL.md"),
+            "---\nname: disabled\ndescription: 没启用\n---\nbody\n",
+        )
+        .unwrap();
+        let before = build_system_prompt(&dir, "default", true, 5, "deepseek-chat").unwrap();
+        assert!(!before.contains("已启用的技能"));
+
+        uare_storage::policy::set_enabled_skills(&dir, "default", &["writer".to_string()]).unwrap();
+        let prompt = build_system_prompt(&dir, "default", true, 5, "deepseek-chat").unwrap();
+        assert!(prompt.contains("# 已启用的技能"));
+        assert!(prompt.contains("- writer: 把草稿改顺"));
+        assert!(prompt.contains("read_skill"));
+        assert!(!prompt.contains("SECRET_BODY"));
+        assert!(!prompt.contains("disabled"));
+        assert!(prompt.ends_with("- writer: 把草稿改顺"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

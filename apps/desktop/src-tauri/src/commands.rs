@@ -29,7 +29,11 @@ use uare_storage::db::{
     ChatDb, Conversation, FileAuditLog, MemoryRevision, Message, MessageToolCall,
 };
 use uare_storage::memory::{self, MemoryDoc, MEMORY_SOFT_LIMIT};
-use uare_storage::policy::{load_policy, set_policy_scope, PermissionScope};
+use uare_storage::policy::{
+    load_policy, reset_agent_policy_defaults as storage_reset_policy_defaults, set_enabled_skills,
+    set_policy_scope, PermissionScope,
+};
+use uare_storage::skills::{self, SkillMeta};
 use uare_storage::workspace::{display_path, ensure_workspace};
 use uare_storage::{
     bootstrap_app, load_config, save_config, test_and_save_provider as storage_test_and_save,
@@ -454,6 +458,8 @@ pub fn open_agent_workspace(agent_id: String) -> Result<String, String> {
 pub struct AgentPolicyView {
     scope: PermissionScope,
     workspace_path: String,
+    enabled_skills: Vec<String>,
+    has_custom_approvals: bool,
 }
 
 fn policy_view(data_dir: &Path, agent_id: &str) -> Result<AgentPolicyView, String> {
@@ -463,6 +469,8 @@ fn policy_view(data_dir: &Path, agent_id: &str) -> Result<AgentPolicyView, Strin
     Ok(AgentPolicyView {
         scope: policy.scope,
         workspace_path: display_path(&resolved),
+        enabled_skills: policy.enabled_skills,
+        has_custom_approvals: policy.global_policy.has_custom_approvals(),
     })
 }
 
@@ -480,6 +488,37 @@ pub fn set_agent_scope(
     let paths = AppPaths::resolve();
     set_policy_scope(&paths.data_dir, &agent_id, scope).map_err(msg)?;
     policy_view(&paths.data_dir, &agent_id)
+}
+
+#[tauri::command]
+pub fn reset_agent_policy_defaults(agent_id: String) -> Result<AgentPolicyView, String> {
+    let paths = AppPaths::resolve();
+    storage_reset_policy_defaults(&paths.data_dir, &agent_id).map_err(msg)?;
+    policy_view(&paths.data_dir, &agent_id)
+}
+
+#[tauri::command]
+pub fn list_available_skills() -> Result<Vec<SkillMeta>, String> {
+    let paths = AppPaths::resolve();
+    Ok(skills::list_skills(&paths.data_dir))
+}
+
+#[tauri::command]
+pub fn set_agent_skills(
+    agent_id: String,
+    enabled_skills: Vec<String>,
+) -> Result<AgentPolicyView, String> {
+    let paths = AppPaths::resolve();
+    set_enabled_skills(&paths.data_dir, &agent_id, &enabled_skills).map_err(msg)?;
+    policy_view(&paths.data_dir, &agent_id)
+}
+
+#[tauri::command]
+pub fn open_skills_dir() -> Result<String, String> {
+    let paths = AppPaths::resolve();
+    let dir = skills::ensure_skills_dir(&paths.data_dir).map_err(msg)?;
+    spawn_open_dir(&dir).map_err(|_| "没能打开技能目录，请稍后再试。".to_string())?;
+    Ok(dir.display().to_string())
 }
 
 #[tauri::command]
@@ -713,6 +752,9 @@ fn running_summary(tool_name: &str, target_path: &str) -> String {
         "search_text" => "正在查找",
         "write_file" => "正在修改",
         "delete_file" => "正在删除",
+        "run_shell" => "正在执行命令",
+        "fetch_url" => "正在查看网页",
+        "read_skill" => "正在查阅技能",
         _ => "正在处理",
     };
     if target_path.is_empty() {
@@ -739,6 +781,9 @@ fn denied_text(tool_name: &str) -> String {
     if tool_name == "delete_file" {
         "用户没有同意这次删除，文件保持原样。请不要再执行删除，可以问问用户接下来怎么办。"
             .to_string()
+    } else if tool_name == "run_shell" {
+        "用户没有同意这次命令执行，命令没有运行。请不要再尝试执行，可以问问用户接下来怎么办。"
+            .to_string()
     } else {
         "用户没有同意这次修改，文件保持原样。请不要再执行修改，可以问问用户想怎么调整。".to_string()
     }
@@ -746,6 +791,7 @@ fn denied_text(tool_name: &str) -> String {
 
 struct ToolRuntimeContext {
     app: AppHandle,
+    data_dir: PathBuf,
     db: ChatDb,
     approvals: Arc<ApprovalRegistry>,
     presence: Arc<Mutex<UiPresenceState>>,
@@ -753,7 +799,7 @@ struct ToolRuntimeContext {
     generation_id: u64,
     agent_id: String,
     agent_name: String,
-    session: Mutex<ToolSession>,
+    session: Arc<Mutex<ToolSession>>,
     cancel: CancellationToken,
     session_write_allowed: Arc<AtomicBool>,
     flash_enabled: bool,
@@ -822,6 +868,7 @@ impl ToolRuntimeContext {
         ));
 
         let mut denial: Option<String> = None;
+        let mut always_tool: Option<String> = None;
         let mut approval_id: Option<String> = None;
         if plan.blocked.is_none() && plan.needs_approval {
             let allowed_for_session =
@@ -873,6 +920,15 @@ impl ToolRuntimeContext {
                     ApprovalDecision::AllowSessionWrite => {
                         self.session_write_allowed.store(true, Ordering::SeqCst);
                     }
+                    ApprovalDecision::AllowAlways => {
+                        if let Ok(true) = crate::runtime::persist_allow_always(
+                            &self.data_dir,
+                            &self.agent_id,
+                            &call.name,
+                        ) {
+                            always_tool = Some(call.name.clone());
+                        }
+                    }
                     ApprovalDecision::Deny => {
                         denial = Some(denied_text(&call.name));
                     }
@@ -885,18 +941,37 @@ impl ToolRuntimeContext {
                 tool_name: call.name.clone(),
                 target_path: plan.target_path.clone(),
                 status: "denied".to_string(),
-                summary: if call.name == "delete_file" {
-                    "已拒绝删除".to_string()
-                } else {
-                    "已拒绝修改".to_string()
+                summary: match call.name.as_str() {
+                    "delete_file" => "已拒绝删除".to_string(),
+                    "run_shell" => "已拒绝执行命令".to_string(),
+                    _ => "已拒绝修改".to_string(),
                 },
                 detail_text: None,
                 content: message,
                 audit: None,
             },
             None => {
-                let mut session = self.session.lock().unwrap_or_else(|err| err.into_inner());
-                session.execute(&call.name, &args)
+                let session = self.session.clone();
+                let name = call.name.clone();
+                let args = args.clone();
+                let always = always_tool.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut session = session.lock().unwrap_or_else(|err| err.into_inner());
+                    if let Some(tool) = always.as_deref() {
+                        session.allow_always(tool);
+                    }
+                    session.execute(&name, &args)
+                })
+                .await
+                .unwrap_or_else(|_| ToolExecution {
+                    tool_name: call.name.clone(),
+                    target_path: String::new(),
+                    status: "failed".to_string(),
+                    summary: "执行中断".to_string(),
+                    detail_text: None,
+                    content: "工具执行意外中断，请稍后再试。".to_string(),
+                    audit: None,
+                })
             }
         };
         if let Some(audit) = &execution.audit {
@@ -1105,9 +1180,11 @@ fn prepare_generation(
         &agent.id,
         policy,
         state.path_locks.clone(),
-    );
+    )
+    .with_cancel(reservation.cancel_token.clone());
     let toolkit = Arc::new(ToolRuntimeContext {
         app: app.clone(),
+        data_dir: data_dir.clone(),
         db: state.db.clone(),
         approvals: state.approvals.clone(),
         presence: state.presence.clone(),
@@ -1115,7 +1192,7 @@ fn prepare_generation(
         generation_id,
         agent_id: agent.id.clone(),
         agent_name: agent.name.clone(),
-        session: Mutex::new(tool_session),
+        session: Arc::new(Mutex::new(tool_session)),
         cancel: reservation.cancel_token.clone(),
         session_write_allowed: Arc::new(AtomicBool::new(false)),
         flash_enabled: cfg.notifications.flash_enabled,

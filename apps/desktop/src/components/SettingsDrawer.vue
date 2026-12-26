@@ -8,6 +8,7 @@ import {
   type PermissionScope,
   type ProviderConfig,
   type ReasoningEffort,
+  type SkillMeta,
 } from "../api";
 import { providerPresets } from "../constants/providers";
 import MemoryDrawer from "./MemoryDrawer.vue";
@@ -48,8 +49,13 @@ const connectError = ref("");
 const connectOk = ref("");
 const scope = ref<PermissionScope>("workspace");
 const workspacePath = ref("");
+const hasCustomApprovals = ref(false);
+const enabledSkills = ref<string[]>([]);
+const availableSkills = ref<SkillMeta[]>([]);
 const policyLoading = ref(false);
 const scopeSaving = ref(false);
+const resettingPolicy = ref(false);
+const savingSkills = ref(false);
 const confirmOpen = ref(false);
 const confirmChecked = ref(false);
 
@@ -59,9 +65,12 @@ async function loadPolicy() {
   if (!props.activeId) return;
   policyLoading.value = true;
   try {
-    const view = await api.getAgentPolicy(props.activeId);
-    scope.value = view.scope;
-    workspacePath.value = view.workspace_path;
+    const [view, skills] = await Promise.all([
+      api.getAgentPolicy(props.activeId),
+      api.listAvailableSkills(),
+    ]);
+    applyPolicyView(view);
+    availableSkills.value = skills;
   } catch (err) {
     emit("toast", errorText(err));
   } finally {
@@ -69,12 +78,66 @@ async function loadPolicy() {
   }
 }
 
+function applyPolicyView(view: {
+  scope: PermissionScope;
+  workspace_path: string;
+  enabled_skills: string[];
+  has_custom_approvals: boolean;
+}) {
+  scope.value = view.scope;
+  workspacePath.value = view.workspace_path;
+  enabledSkills.value = [...view.enabled_skills];
+  hasCustomApprovals.value = view.has_custom_approvals;
+}
+
+async function resetPolicyDefaults() {
+  if (resettingPolicy.value) return;
+  resettingPolicy.value = true;
+  try {
+    const view = await api.resetAgentPolicyDefaults(props.activeId);
+    applyPolicyView(view);
+    emit("toast", "已恢复默认审批，修改和删除前会重新请你确认");
+  } catch (err) {
+    emit("toast", errorText(err));
+  } finally {
+    resettingPolicy.value = false;
+  }
+}
+
+function skillEnabled(name: string): boolean {
+  return enabledSkills.value.includes(name);
+}
+
+async function toggleSkill(name: string) {
+  if (savingSkills.value) return;
+  savingSkills.value = true;
+  const next = skillEnabled(name)
+    ? enabledSkills.value.filter((item) => item !== name)
+    : [...enabledSkills.value, name];
+  try {
+    const view = await api.setAgentSkills(props.activeId, next);
+    applyPolicyView(view);
+  } catch (err) {
+    emit("toast", errorText(err));
+  } finally {
+    savingSkills.value = false;
+  }
+}
+
+async function openSkillsDir() {
+  try {
+    await api.openSkillsDir();
+    emit("toast", "已打开技能目录");
+  } catch (err) {
+    emit("toast", errorText(err));
+  }
+}
+
 async function applyScope(next: PermissionScope) {
   scopeSaving.value = true;
   try {
     const view = await api.setAgentScope(props.activeId, next);
-    scope.value = view.scope;
-    workspacePath.value = view.workspace_path;
+    applyPolicyView(view);
     emit(
       "toast",
       next === "global"
@@ -370,6 +433,63 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
             @click="openWorkspace"
           >
             打开专属空间
+          </button>
+        </div>
+        <div
+          v-if="hasCustomApprovals"
+          class="mt-2 flex items-center gap-2 rounded-[var(--radius-md)] border border-line bg-canvas px-3 py-2"
+        >
+          <p class="min-w-0 flex-1 text-[11px] leading-relaxed text-muted">
+            有些操作已设为「总是允许」，不再逐次确认。
+          </p>
+          <button
+            type="button"
+            class="shrink-0 rounded-[var(--radius-sm)] border border-line bg-white px-2 py-1 text-[11px] text-ink transition-colors hover:bg-canvas disabled:opacity-60"
+            :disabled="resettingPolicy"
+            @click="resetPolicyDefaults"
+          >
+            恢复默认审批
+          </button>
+        </div>
+      </section>
+
+      <section>
+        <h2 class="mb-2 text-[12px] font-medium text-muted">技能</h2>
+        <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
+          <p v-if="availableSkills.length === 0" class="text-[11px] leading-relaxed text-muted">
+            暂无技能，把含 SKILL.md 的文件夹（或单个 .md 文件）放进技能目录即可
+          </p>
+          <div v-else class="space-y-2">
+            <label
+              v-for="skill in availableSkills"
+              :key="skill.name"
+              class="flex cursor-pointer items-start gap-2 text-[12px] leading-relaxed"
+            >
+              <input
+                type="checkbox"
+                class="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[#18181b]"
+                :checked="skillEnabled(skill.name)"
+                :disabled="savingSkills"
+                @change="toggleSkill(skill.name)"
+              />
+              <span class="min-w-0 flex-1">
+                <span class="block font-medium text-ink">{{ skill.name }}</span>
+                <span
+                  v-if="skill.description"
+                  class="block text-[11px] text-muted skill-desc"
+                  :title="skill.description"
+                >
+                  {{ skill.description }}
+                </span>
+              </span>
+            </label>
+          </div>
+          <button
+            type="button"
+            class="mt-2.5 flex h-8 w-full items-center justify-center rounded-[var(--radius-sm)] border border-line bg-white text-[12px] font-medium text-ink transition-colors hover:bg-canvas"
+            @click="openSkillsDir"
+          >
+            打开技能目录
           </button>
         </div>
       </section>
