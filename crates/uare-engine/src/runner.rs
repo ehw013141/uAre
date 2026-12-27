@@ -152,6 +152,7 @@ fn running_summary(tool_name: &str, target_path: &str) -> String {
         "run_shell" => "正在执行命令",
         "fetch_url" => "正在查看网页",
         "read_skill" => "正在查阅技能",
+        "save_skill" => "正在保存技能",
         "recall" => "正在翻笔记本",
         "remember" => "正在记下来",
         _ => "正在处理",
@@ -170,6 +171,9 @@ fn denied_text(tool_name: &str) -> String {
     } else if tool_name == "run_shell" {
         "用户没有同意这次命令执行，命令没有运行。请不要再尝试执行，可以问问用户接下来怎么办。"
             .to_string()
+    } else if tool_name == "save_skill" {
+        "用户没有同意保存技能，技能没有改动。请不要再执行保存，可以问问用户接下来怎么办。"
+            .to_string()
     } else {
         "用户没有同意这次修改，文件保持原样。请不要再执行修改，可以问问用户想怎么调整。".to_string()
     }
@@ -182,6 +186,7 @@ fn approval_summary(tool_name: &str, target_path: &str) -> String {
         "run_shell" => format!("想在 {target_path} 执行命令"),
         "fetch_url" => format!("想查看网页 {target_path}"),
         "read_skill" => format!("想查阅技能 {target_path}"),
+        "save_skill" => format!("想保存技能 {target_path}"),
         _ => format!("想访问 {target_path}"),
     }
 }
@@ -245,7 +250,10 @@ impl RunnerToolBridge {
                         call_id: call_id.clone(),
                         tool_name: call.name.clone(),
                         target_path: plan.target_path.clone(),
-                        summary: approval_summary(&call.name, &plan.target_path),
+                        summary: plan
+                            .summary
+                            .clone()
+                            .unwrap_or_else(|| approval_summary(&call.name, &plan.target_path)),
                         diff_preview: plan.diff_preview.clone(),
                         warning: None,
                     })
@@ -254,10 +262,15 @@ impl RunnerToolBridge {
                 match decision {
                     ApprovalDecision::AllowOnce => {}
                     ApprovalDecision::AllowSessionWrite => {
-                        self.session_write_allowed.store(true, Ordering::SeqCst);
+                        // save_skill 恒需逐次确认：收到「本轮允许改文件」也只按本次放行。
+                        if call.name != "save_skill" {
+                            self.session_write_allowed.store(true, Ordering::SeqCst);
+                        }
                     }
                     ApprovalDecision::AllowAlways => {
-                        if uare_storage::policy::is_askable_tool(&call.name)
+                        // save_skill 永不支持「总是允许」，也不写入任何持久化免批记录。
+                        if call.name != "save_skill"
+                            && uare_storage::policy::is_askable_tool(&call.name)
                             && uare_storage::policy::allow_tool_always(
                                 &self.data_dir,
                                 &self.agent_id,
@@ -283,6 +296,7 @@ impl RunnerToolBridge {
                 summary: match call.name.as_str() {
                     "delete_file" => "已拒绝删除".to_string(),
                     "run_shell" => "已拒绝执行命令".to_string(),
+                    "save_skill" => "已拒绝保存技能".to_string(),
                     _ => "已拒绝修改".to_string(),
                 },
                 detail_text: None,
@@ -1557,6 +1571,95 @@ mod tests {
         let doc = memory::load_doc(&data_dir, "default").unwrap();
         assert!(doc.render().contains("阿远"));
         assert!(!seen.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn save_skill_approval_cannot_escalate_or_allow_session_write() {
+        let data_dir = temp_data_dir("save-skill-approval");
+        let db = ChatDb::open(&data_dir).unwrap();
+        let conversation = db.create_conversation("default", "小芽", "你好呀").unwrap();
+        set_policy_scope(&data_dir, "default", PermissionScope::Global).unwrap();
+        let workspace = ensure_workspace(&data_dir, "default").unwrap();
+        let note_path = workspace.join("note.txt").to_string_lossy().to_string();
+        let save_args = json!({
+            "name": "周报整理",
+            "description": "把零散记录整理成周报",
+            "content": "1. 收集记录\n2. 归类\n3. 成稿"
+        })
+        .to_string();
+        let save_args_1 = save_args.clone();
+        let save_args_2 = save_args;
+        let note_args_1 = json!({"path": "note.txt", "content": "第一版"}).to_string();
+        let note_args_2 = json!({"path": "note.txt", "content": "第二版"}).to_string();
+
+        let (url, _seen) = spawn_mock(move |idx, _| match idx {
+            0 => sse_tool_call("call-save-1", "save_skill", &save_args_1),
+            1 => sse_tool_call("call-save-2", "save_skill", &save_args_2),
+            2 => sse_tool_call("call-note-1", "write_file", &note_args_1),
+            3 => sse_tool_call("call-note-2", "write_file", &note_args_2),
+            _ => sse_text("都处理完了"),
+        })
+        .await;
+        point_provider_to(&data_dir, &url);
+
+        let hooks = Arc::new(StubHooks::new());
+        let gate = Arc::new(StubGate::new(vec![
+            ApprovalDecision::AllowAlways,
+            ApprovalDecision::AllowSessionWrite,
+            ApprovalDecision::AllowOnce,
+            ApprovalDecision::AllowOnce,
+        ]));
+        let anchors = Mutex::new(HashMap::new());
+        let prepared = prepare_for(
+            &data_dir,
+            &db,
+            &conversation.id,
+            Some("把这套流程存成技能"),
+            hooks.clone(),
+            gate.clone(),
+            CancellationToken::new(),
+            &anchors,
+        )
+        .unwrap();
+        let outcome = run_turn(&db, prepared, hooks.as_ref()).await;
+        assert_eq!(outcome.status, TurnStatus::Completed);
+        assert_eq!(outcome.content, "都处理完了");
+
+        let requests = gate.requests();
+        assert_eq!(
+            requests.len(),
+            4,
+            "save_skill 的「总是允许 / 本轮允许改文件」都只按本次放行，不能豁免后续审批"
+        );
+        let names: Vec<&str> = requests
+            .iter()
+            .map(|item| item.tool_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["save_skill", "save_skill", "write_file", "write_file"]
+        );
+        assert_eq!(requests[0].summary, "新建技能「周报整理」");
+        assert_eq!(requests[1].summary, "更新技能「周报整理」");
+        assert!(requests[0]
+            .diff_preview
+            .as_deref()
+            .unwrap_or("")
+            .contains("+name:"));
+
+        let detail = uare_storage::skills::read_skill_detail(&data_dir, "周报整理").unwrap();
+        assert_eq!(detail.description, "把零散记录整理成周报");
+        assert_eq!(detail.content, "1. 收集记录\n2. 归类\n3. 成稿");
+        let policy = uare_storage::policy::load_policy(&data_dir, "default").unwrap();
+        assert!(policy.allows_skill("周报整理"));
+        assert_eq!(policy.action_for("save_skill"), ToolPolicyAction::Ask);
+        assert_eq!(policy.global_policy.write_file, ToolPolicyAction::Ask);
+        assert!(!policy.global_policy.has_custom_approvals());
+        assert_eq!(std::fs::read_to_string(&note_path).unwrap(), "第二版");
+        let calls = db.tool_calls(&conversation.id).unwrap();
+        assert_eq!(calls.len(), 4);
+        assert!(calls.iter().all(|item| item.status == "ok"));
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

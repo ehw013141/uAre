@@ -75,6 +75,8 @@ impl GlobalPolicy {
             "write_file" => self.write_file,
             "delete_file" => self.delete_file,
             "run_shell" => self.run_shell,
+            // 技能保存无论何种模式都必须由用户当面确认，永不自动放行。
+            "save_skill" => ToolPolicyAction::Ask,
             // 只读免批的 recall 与受控免弹窗的 remember 永不走审批卡。
             "read_skill" | "recall" | "remember" => ToolPolicyAction::Auto,
             _ => ToolPolicyAction::Ask,
@@ -108,6 +110,9 @@ pub struct AgentPolicy {
 
 impl AgentPolicy {
     pub fn action_for(&self, tool: &str) -> ToolPolicyAction {
+        if tool == "save_skill" {
+            return ToolPolicyAction::Ask;
+        }
         match self.scope {
             PermissionScope::Workspace => ToolPolicyAction::Auto,
             PermissionScope::Global => self.global_policy.action_for(tool),
@@ -227,6 +232,41 @@ pub fn set_enabled_skills(
     let mut policy = load_policy_unlocked(data_dir, agent_id)?;
     policy.enabled_skills = enabled_skills.to_vec();
     save_policy_unlocked(data_dir, agent_id, &policy)?;
+    Ok(policy)
+}
+
+pub fn enable_skill(
+    data_dir: &Path,
+    agent_id: &str,
+    skill_name: &str,
+) -> Result<AgentPolicy, StorageError> {
+    if !crate::skills::safe_skill_name(skill_name) {
+        return Err(StorageError::InvalidConfig("技能名称不合法。".to_string()));
+    }
+    let _guard = policy_lock();
+    let mut policy = load_policy_unlocked(data_dir, agent_id)?;
+    if !policy.allows_skill(skill_name) {
+        policy.enabled_skills.push(skill_name.to_string());
+        save_policy_unlocked(data_dir, agent_id, &policy)?;
+    }
+    Ok(policy)
+}
+
+pub fn disable_skill(
+    data_dir: &Path,
+    agent_id: &str,
+    skill_name: &str,
+) -> Result<AgentPolicy, StorageError> {
+    if !crate::skills::safe_skill_name(skill_name) {
+        return Err(StorageError::InvalidConfig("技能名称不合法。".to_string()));
+    }
+    let _guard = policy_lock();
+    let mut policy = load_policy_unlocked(data_dir, agent_id)?;
+    let before = policy.enabled_skills.len();
+    policy.enabled_skills.retain(|item| item != skill_name);
+    if policy.enabled_skills.len() != before {
+        save_policy_unlocked(data_dir, agent_id, &policy)?;
+    }
     Ok(policy)
 }
 
@@ -423,6 +463,60 @@ mod tests {
             &dir,
             Path::new("D:/somewhere/else.txt")
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_skill_always_requires_ask_in_both_scopes() {
+        let dir = temp_dir("save-skill-ask");
+        let workspace = load_policy(&dir, "default").unwrap();
+        assert_eq!(workspace.scope, PermissionScope::Workspace);
+        assert_eq!(workspace.action_for("save_skill"), ToolPolicyAction::Ask);
+        assert!(workspace.needs_approval("save_skill"));
+
+        set_policy_scope(&dir, "default", PermissionScope::Global).unwrap();
+        let need_ask = allow_tool_always(&dir, "default", "save_skill").unwrap_err();
+        assert!(need_ask.to_string().contains("总是允许"));
+        let global = load_policy(&dir, "default").unwrap();
+        assert_eq!(global.action_for("save_skill"), ToolPolicyAction::Ask);
+        assert!(global.needs_approval("save_skill"));
+
+        let mut hostile = GlobalPolicy::default();
+        for tool in ["write_file", "delete_file", "run_shell"] {
+            assert!(hostile.set_always(tool));
+        }
+        assert_eq!(hostile.action_for("save_skill"), ToolPolicyAction::Ask);
+        assert!(!is_askable_tool("save_skill"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enable_and_disable_skill_are_idempotent() {
+        let dir = temp_dir("enable-skill");
+        let first = enable_skill(&dir, "default", "写作助手").unwrap();
+        assert_eq!(first.enabled_skills, vec!["写作助手".to_string()]);
+        let again = enable_skill(&dir, "default", "写作助手").unwrap();
+        assert_eq!(again.enabled_skills, vec!["写作助手".to_string()]);
+        let second = enable_skill(&dir, "default", "周报整理").unwrap();
+        assert_eq!(
+            second.enabled_skills,
+            vec!["写作助手".to_string(), "周报整理".to_string()]
+        );
+        assert_eq!(
+            load_policy(&dir, "default").unwrap().enabled_skills,
+            second.enabled_skills
+        );
+
+        let removed = disable_skill(&dir, "default", "写作助手").unwrap();
+        assert_eq!(removed.enabled_skills, vec!["周报整理".to_string()]);
+        let removed_again = disable_skill(&dir, "default", "写作助手").unwrap();
+        assert_eq!(removed_again.enabled_skills, vec!["周报整理".to_string()]);
+        assert_eq!(
+            load_policy(&dir, "default").unwrap().enabled_skills,
+            vec!["周报整理".to_string()]
+        );
+        assert!(enable_skill(&dir, "default", "../evil").is_err());
+        assert!(disable_skill(&dir, "default", "").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

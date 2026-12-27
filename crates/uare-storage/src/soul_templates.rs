@@ -8,6 +8,7 @@ use crate::{StorageError, Templates};
 
 pub const GUIDED_ID: &str = "guided";
 pub const BLANK_ID: &str = "blank";
+pub const SOUL_MAX_CHARS: usize = 3_000;
 
 const BLANK_SOUL: &str = "# 人设\n\n在这里写下你希望这位伙伴是什么样的人：怎么称呼自己、说话风格、擅长什么、有哪些边界。\n";
 
@@ -41,7 +42,7 @@ pub fn list_soul_templates() -> Vec<SoulTemplate> {
         SoulTemplate {
             id: BLANK_ID.to_string(),
             name: "空白自定义".to_string(),
-            description: "极简底板：适合直接写一份自己的 SOUL.md".to_string(),
+            description: "极简底板：适合直接写一份自己的人设".to_string(),
             content: BLANK_SOUL.to_string(),
         },
     ]
@@ -63,7 +64,7 @@ pub fn apply_soul_template(
     if !root.is_dir() {
         return Err(StorageError::UnknownPreset(agent_id.to_string()));
     }
-    fs::write(root.join("SOUL.md"), template.content)?;
+    crate::write_atomic(&root.join("SOUL.md"), &template.content)?;
     Ok(())
 }
 
@@ -77,6 +78,29 @@ pub fn read_soul(data_dir: &Path, agent_id: &str) -> Result<String, StorageError
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(err) => Err(StorageError::Io(err)),
     }
+}
+
+pub fn save_soul(data_dir: &Path, agent_id: &str, content: &str) -> Result<String, StorageError> {
+    if !safe_agent_id(agent_id) {
+        return Err(StorageError::InvalidConfig("伙伴标识不合法。".to_string()));
+    }
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err(StorageError::InvalidConfig(
+            "人设内容不能为空。".to_string(),
+        ));
+    }
+    if trimmed.chars().count() > SOUL_MAX_CHARS {
+        return Err(StorageError::InvalidConfig(format!(
+            "人设内容超过 {SOUL_MAX_CHARS} 字上限，建议精简，具体流程可沉淀到技能里。"
+        )));
+    }
+    let root = data_dir.join("agents").join(agent_id);
+    if !root.is_dir() {
+        return Err(StorageError::UnknownPreset(agent_id.to_string()));
+    }
+    crate::write_atomic(&root.join("SOUL.md"), trimmed)?;
+    Ok(trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -138,6 +162,36 @@ mod tests {
         assert!(apply_soul_template(&dir, "../evil", GUIDED_ID).is_err());
         assert!(apply_soul_template(&dir, "ghost", GUIDED_ID).is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_soul_writes_atomically_and_rejects_empty_or_over_limit() {
+        let dir = temp_dir("save");
+        crate::bootstrap::bootstrap(&dir).unwrap();
+        let saved = save_soul(&dir, "default", "  我是小助手\n喜欢把话说清楚。\n").unwrap();
+        assert_eq!(saved, "我是小助手\n喜欢把话说清楚。");
+        assert_eq!(read_soul(&dir, "default").unwrap(), saved);
+        let entries: Vec<_> = fs::read_dir(dir.join("agents/default"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            entries.iter().all(|name| !name.contains("tmp")),
+            "{entries:?}"
+        );
+
+        assert!(save_soul(&dir, "default", "   ").is_err());
+        let exact = "字".repeat(SOUL_MAX_CHARS);
+        assert_eq!(save_soul(&dir, "default", &exact).unwrap(), exact);
+        let err = save_soul(&dir, "default", &"字".repeat(SOUL_MAX_CHARS + 1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("3000"), "{err}");
+        assert_eq!(read_soul(&dir, "default").unwrap(), exact);
+        assert!(save_soul(&dir, "../evil", "内容").is_err());
+        assert!(save_soul(&dir, "ghost", "内容").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

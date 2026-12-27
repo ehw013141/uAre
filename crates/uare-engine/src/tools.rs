@@ -257,6 +257,22 @@ pub fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "save_skill",
+                "description": "把一套已经跑通、以后还会反复用到的做事流程保存成技能，保存后会自动为当前伙伴启用。只在用户明确要求做成技能，或刚跑通一套明确可复用的多步工作流值得沉淀时调用；一次性任务不要调用。调用后会弹出卡片请用户确认，确认后才会保存。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "技能名称，简短明确，最多 64 个字"},
+                        "description": {"type": "string", "description": "一句话说明这个技能用来做什么、什么时候用，最多 500 个字"},
+                        "content": {"type": "string", "description": "技能的完整步骤说明，写清楚每一步怎么做"}
+                    },
+                    "required": ["name", "description", "content"]
+                }
+            }
+        }),
     ]
 }
 
@@ -267,6 +283,7 @@ pub struct PlannedTool {
     pub blocked: Option<String>,
     pub needs_approval: bool,
     pub diff_preview: Option<String>,
+    pub summary: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -705,6 +722,7 @@ impl ToolSession {
             blocked: None,
             needs_approval: false,
             diff_preview: None,
+            summary: None,
         };
         match name {
             "list_dir" | "read_file" | "search_text" => match self.resolve(args) {
@@ -780,6 +798,50 @@ impl ToolSession {
                         planned.needs_approval = self.needs_approval("fetch_url");
                     }
                     Err(err) => planned.blocked = Some(err),
+                }
+            }
+            "save_skill" => {
+                let Some(skill_name) = non_empty_arg(args, "name") else {
+                    planned.blocked = Some("请提供技能名称。".to_string());
+                    return planned;
+                };
+                let Some(description) = non_empty_arg(args, "description") else {
+                    planned.blocked = Some("请填写一句话说明。".to_string());
+                    return planned;
+                };
+                let Some(content) = non_empty_arg(args, "content") else {
+                    planned.blocked = Some("请填写技能步骤。".to_string());
+                    return planned;
+                };
+                match skills::preview_save_skill(
+                    &self.data_dir,
+                    &skill_name,
+                    &description,
+                    &content,
+                ) {
+                    Ok(preview) => {
+                        planned.target_path = skill_name;
+                        planned.needs_approval = true;
+                        planned.summary = Some(if preview.is_update {
+                            format!("更新技能「{}」", planned.target_path)
+                        } else {
+                            format!("新建技能「{}」", planned.target_path)
+                        });
+                        let diff = if preview.is_update {
+                            build_diff(preview.old_raw.as_deref(), &preview.new_raw)
+                        } else {
+                            build_diff(None, &preview.new_raw)
+                        };
+                        let text = if diff.text.is_empty() {
+                            build_diff(None, &preview.new_raw).text
+                        } else {
+                            diff.text
+                        };
+                        if !text.is_empty() {
+                            planned.diff_preview = Some(text);
+                        }
+                    }
+                    Err(err) => planned.blocked = Some(err.to_string()),
                 }
             }
             "read_skill" => match non_empty_arg(args, "name") {
@@ -867,6 +929,7 @@ impl ToolSession {
             "write_file" => self.exec_write_file(args),
             "delete_file" => self.exec_delete_file(args),
             "read_skill" => self.exec_read_skill(args),
+            "save_skill" => self.exec_save_skill(args),
             "recall" => self.exec_recall(args),
             "remember" => self.exec_remember(args),
             _ => Err(Failure::failed(format!("没有这个工具：{name}"))),
@@ -1508,6 +1571,35 @@ impl ToolSession {
             audit: None,
         })
     }
+
+    fn exec_save_skill(&self, args: &Value) -> Result<Success, Failure> {
+        let name = non_empty_arg(args, "name")
+            .ok_or_else(|| Failure::failed("请提供技能名称。".to_string()))?;
+        let description = non_empty_arg(args, "description")
+            .ok_or_else(|| Failure::failed("请填写一句话说明。".to_string()))?;
+        let content = non_empty_arg(args, "content")
+            .ok_or_else(|| Failure::failed("请填写技能步骤。".to_string()))?;
+        let meta = skills::save_skill(&self.data_dir, &name, &description, &content)
+            .map_err(|err| Failure::failed(err.to_string()))?;
+        uare_storage::policy::enable_skill(&self.data_dir, &self.agent_id, &meta.name)
+            .map_err(|err| Failure::failed(err.to_string()))?;
+        if !self.allows_skill(&meta.name) {
+            let mut policy = self.policy.write().unwrap_or_else(|err| err.into_inner());
+            if !policy.allows_skill(&meta.name) {
+                policy.enabled_skills.push(meta.name.clone());
+            }
+        }
+        Ok(Success {
+            target_path: meta.name.clone(),
+            summary: format!("已保存并启用技能「{}」", meta.name),
+            detail: Some(content),
+            content: format!(
+                "操作成功：已保存技能「{}」（{}），并已为当前伙伴启用，后续步骤可直接用 read_skill 查阅。",
+                meta.name, meta.description
+            ),
+            audit: None,
+        })
+    }
 }
 
 fn collect_entries(
@@ -2046,9 +2138,9 @@ mod tests {
     }
 
     #[test]
-    fn tool_set_grows_to_ten_with_recall_and_remember() {
+    fn tool_set_grows_to_eleven_with_save_skill() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 10);
+        assert_eq!(defs.len(), 11);
         let names: Vec<String> = defs
             .iter()
             .map(|item| item["function"]["name"].as_str().unwrap_or("").to_string())
@@ -2060,6 +2152,7 @@ mod tests {
             "write_file",
             "delete_file",
             "read_skill",
+            "save_skill",
             "run_shell",
             "fetch_url",
             "recall",
@@ -2220,6 +2313,100 @@ mod tests {
         assert!(plan_bad.blocked.is_some());
         let plan_ok = tool.plan("recall", &json!({"query": "图表"}));
         assert!(!plan_ok.needs_approval && plan_ok.blocked.is_none());
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn save_skill_plan_always_needs_approval_and_execute_saves_and_enables() {
+        let data = temp_data_dir("save-skill");
+        let tool = session(&data, AgentPolicy::default());
+        let args = json!({
+            "name": "周报整理",
+            "description": "把零散记录整理成周报",
+            "content": "1. 收集本周记录\n2. 按项目归类\n3. 写出初稿"
+        });
+
+        let plan = tool.plan("save_skill", &args);
+        assert!(plan.blocked.is_none(), "{:?}", plan.blocked);
+        assert!(
+            plan.needs_approval,
+            "workspace 模式下 save_skill 也必须审批"
+        );
+        assert_eq!(plan.target_path, "周报整理");
+        assert_eq!(plan.summary.as_deref(), Some("新建技能「周报整理」"));
+        assert!(plan
+            .diff_preview
+            .as_deref()
+            .unwrap_or("")
+            .contains("+name:"));
+        assert!(!tool.allow_always("save_skill"));
+
+        let blocked = tool.plan(
+            "save_skill",
+            &json!({
+                "name": "危险技能",
+                "description": "说明",
+                "content": "密码：hunter2"
+            }),
+        );
+        assert!(blocked
+            .blocked
+            .as_deref()
+            .unwrap_or("")
+            .contains("敏感信息"));
+        let missing = tool.plan("save_skill", &json!({"name": "缺内容"}));
+        assert!(missing.blocked.is_some());
+
+        let result = run_tool(&tool, "save_skill", &args);
+        assert_eq!(result.status, "ok", "{}", result.content);
+        assert_eq!(result.target_path, "周报整理");
+        assert!(result.content.contains("已保存技能"));
+        assert!(result.content.contains("已为当前伙伴启用"));
+        let detail = skills::read_skill_detail(&data, "周报整理").unwrap();
+        assert_eq!(detail.description, "把零散记录整理成周报");
+        assert!(detail.content.contains("按项目归类"));
+        let saved_policy = uare_storage::policy::load_policy(&data, "xiaoman").unwrap();
+        assert!(saved_policy.allows_skill("周报整理"));
+        assert!(tool.policy().allows_skill("周报整理"));
+        let read = run_tool(&tool, "read_skill", &json!({"name": "周报整理"}));
+        assert_eq!(read.status, "ok", "{}", read.content);
+
+        let update_args = json!({
+            "name": "周报整理",
+            "description": "把零散记录整理成周报（新版）",
+            "content": "1. 收集记录\n2. 归类\n3. 润色定稿"
+        });
+        let update_plan = tool.plan("save_skill", &update_args);
+        assert!(update_plan.needs_approval);
+        assert_eq!(update_plan.summary.as_deref(), Some("更新技能「周报整理」"));
+        assert!(update_plan
+            .diff_preview
+            .as_deref()
+            .unwrap_or("")
+            .contains("-"));
+        assert!(update_plan
+            .diff_preview
+            .as_deref()
+            .unwrap_or("")
+            .contains("+"));
+        let updated = run_tool(&tool, "save_skill", &update_args);
+        assert_eq!(updated.status, "ok", "{}", updated.content);
+        assert_eq!(
+            skills::read_skill_detail(&data, "周报整理")
+                .unwrap()
+                .description,
+            "把零散记录整理成周报（新版）"
+        );
+
+        let mut global_policy = AgentPolicy::default();
+        global_policy.scope = PermissionScope::Global;
+        let global = session(&data, global_policy);
+        let global_plan = global.plan("save_skill", &args);
+        assert!(global_plan.blocked.is_none());
+        assert!(
+            global_plan.needs_approval,
+            "全局模式下 save_skill 也必须审批"
+        );
         let _ = fs::remove_dir_all(&data);
     }
 }

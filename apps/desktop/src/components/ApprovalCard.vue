@@ -13,10 +13,17 @@ const emit = defineEmits<{
 
 const isDelete = computed(() => props.approval.tool_name === "delete_file");
 const isShell = computed(() => props.approval.tool_name === "run_shell");
+const isSaveSkill = computed(() => props.approval.tool_name === "save_skill");
 const isDanger = computed(() => isDelete.value || isShell.value);
 const title = computed(() => {
   if (isShell.value) return `${props.agentName}想执行一条命令`;
   if (isDelete.value) return `${props.agentName}想删除`;
+  if (isSaveSkill.value) {
+    const action = (props.approval.summary ?? "").startsWith("更新技能")
+      ? "想更新技能"
+      : "想保存技能";
+    return `${props.agentName}${action}「${props.approval.target_path}」`;
+  }
   return `${props.agentName}${props.approval.summary}`;
 });
 const diff = computed(() => {
@@ -64,6 +71,9 @@ function diffClass(line: string): string {
       <p class="break-all text-ink">{{ approval.target_path }}</p>
       <p class="mt-1.5">要执行的命令</p>
     </div>
+    <div v-if="isSaveSkill" class="px-3 py-2 text-[12px] leading-relaxed text-muted">
+      <p>确认后会保存到本地技能目录，并为「{{ agentName }}」自动启用。</p>
+    </div>
     <div
       v-if="diff.length > 0"
       class="scroll-thin mx-3 mb-2 max-h-44 overflow-auto rounded-[var(--radius-xs)] border border-line bg-[#FAFAFA] px-2 py-1.5 font-mono text-[11px] leading-[17px]"
@@ -83,10 +93,10 @@ function diffClass(line: string): string {
         class="rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1 text-[12px] text-muted transition-colors hover:text-ink"
         @click="emit('resolve', 'deny')"
       >
-        拒绝
+        {{ isSaveSkill ? "暂不保存" : "拒绝" }}
       </button>
       <button
-        v-if="!isDanger"
+        v-if="!isDanger && !isSaveSkill"
         type="button"
         class="rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1 text-[12px] text-ink transition-colors hover:bg-canvas"
         @click="emit('resolve', 'allow_session_write')"
@@ -94,6 +104,7 @@ function diffClass(line: string): string {
         本轮允许改文件
       </button>
       <button
+        v-if="!isSaveSkill"
         type="button"
         class="rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1 text-[12px] text-ink transition-colors hover:bg-canvas"
         @click="emit('resolve', 'allow_always')"
@@ -105,7 +116,7 @@ function diffClass(line: string): string {
         class="rounded-[var(--radius-sm)] bg-accent px-3 py-1 text-[12px] font-medium text-white transition-opacity hover:opacity-90"
         @click="emit('resolve', 'allow_once')"
       >
-        允许这一次
+        {{ isSaveSkill ? "保存并启用" : "允许这一次" }}
       </button>
     </div>
   </div>

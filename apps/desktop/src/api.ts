@@ -277,6 +277,10 @@ export interface SkillMeta {
   description: string;
 }
 
+export interface SkillDetail extends SkillMeta {
+  content: string;
+}
+
 export type StreamEventKind =
   | "started"
   | "phase_changed"
@@ -375,6 +379,8 @@ export const api = {
   agentAndPresets: () => invoke<AgentAndPresets>("get_active_agent_and_presets"),
   listSoulTemplates: () => invoke<SoulTemplate[]>("list_soul_templates"),
   readAgentSoul: (agentId: string) => invoke<string>("read_agent_soul", { agentId }),
+  saveAgentSoul: (agentId: string, content: string) =>
+    invoke<string>("save_agent_soul", { agentId, content }),
   applySoulTemplate: (agentId: string, templateId: string) =>
     invoke<void>("apply_soul_template", { agentId, templateId }),
   switchAgent: (agentId: string) => invoke<AgentMeta>("switch_agent", { agentId }),
@@ -462,6 +468,11 @@ export const api = {
   resetAgentPolicyDefaults: (agentId: string) =>
     invoke<AgentPolicyView>("reset_agent_policy_defaults", { agentId }),
   listAvailableSkills: () => invoke<SkillMeta[]>("list_available_skills"),
+  getSkillDetail: (name: string) => invoke<SkillDetail>("get_skill_detail", { name }),
+  saveSkillManual: (agentId: string, name: string, description: string, content: string) =>
+    invoke<SkillMeta>("save_skill_manual", { agentId, name, description, content }),
+  deleteSkillManual: (agentId: string, name: string) =>
+    invoke<void>("delete_skill_manual", { agentId, name }),
   setAgentSkills: (agentId: string, enabledSkills: string[]) =>
     invoke<AgentPolicyView>("set_agent_skills", { agentId, enabledSkills }),
   openSkillsDir: () => invoke<string>("open_skills_dir"),

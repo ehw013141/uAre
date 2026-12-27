@@ -31,10 +31,11 @@ use uare_storage::db::{
 use uare_storage::memory::{self, MemoryDoc, MEMORY_SOFT_LIMIT};
 use uare_storage::notes::{self, NoteItem, NoteKind};
 use uare_storage::policy::{
-    load_policy, reset_agent_policy_defaults as storage_reset_policy_defaults, set_enabled_skills,
+    disable_skill, enable_skill, load_policy,
+    reset_agent_policy_defaults as storage_reset_policy_defaults, set_enabled_skills,
     set_policy_scope, PermissionScope,
 };
-use uare_storage::skills::{self, SkillMeta};
+use uare_storage::skills::{self, SkillDetail, SkillMeta};
 use uare_storage::soul_templates::{self, SoulTemplate};
 use uare_storage::workspace::{display_path, ensure_workspace};
 use uare_storage::{
@@ -819,6 +820,12 @@ pub fn read_agent_soul(agent_id: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+pub fn save_agent_soul(agent_id: String, content: String) -> Result<String, String> {
+    let paths = AppPaths::resolve();
+    soul_templates::save_soul(&paths.data_dir, &agent_id, &content).map_err(msg)
+}
+
+#[tauri::command]
 pub fn apply_soul_template(agent_id: String, template_id: String) -> Result<(), String> {
     let paths = AppPaths::resolve();
     soul_templates::apply_soul_template(&paths.data_dir, &agent_id, &template_id).map_err(msg)
@@ -905,6 +912,33 @@ pub fn reset_agent_policy_defaults(agent_id: String) -> Result<AgentPolicyView, 
 pub fn list_available_skills() -> Result<Vec<SkillMeta>, String> {
     let paths = AppPaths::resolve();
     Ok(skills::list_skills(&paths.data_dir))
+}
+
+#[tauri::command]
+pub fn get_skill_detail(name: String) -> Result<SkillDetail, String> {
+    let paths = AppPaths::resolve();
+    skills::read_skill_detail(&paths.data_dir, &name).map_err(msg)
+}
+
+#[tauri::command]
+pub fn save_skill_manual(
+    agent_id: String,
+    name: String,
+    description: String,
+    content: String,
+) -> Result<SkillMeta, String> {
+    let paths = AppPaths::resolve();
+    let meta = skills::save_skill(&paths.data_dir, &name, &description, &content).map_err(msg)?;
+    enable_skill(&paths.data_dir, &agent_id, &meta.name).map_err(msg)?;
+    Ok(meta)
+}
+
+#[tauri::command]
+pub fn delete_skill_manual(agent_id: String, name: String) -> Result<(), String> {
+    let paths = AppPaths::resolve();
+    skills::delete_skill(&paths.data_dir, &name).map_err(msg)?;
+    disable_skill(&paths.data_dir, &agent_id, &name).map_err(msg)?;
+    Ok(())
 }
 
 #[tauri::command]

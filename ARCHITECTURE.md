@@ -54,11 +54,11 @@ crates/uare-storage      纯同步本地存储层（无网络与异步运行时�
   bootstrap.rs           rust-embed 首次启动幂等展开（缺失才补齐）
   config.rs              config.toml 强类型读写，拒绝明文密钥；`[provider_profiles]` 按服务商记住上次 `base_url` / `model`
   agents.rs              伙伴资料卡（含可选 `avatar` 文件名与读取时填充的 `avatar_version`）、官方模板列举、按需实例化、切换、已有本地伙伴兼容列举、头像 256×256 中心裁切落盘/清除与改名
-  soul_templates.rs      初始人设模板清单（引导学习型 / 空白自定义）读取与套用写入
+  soul_templates.rs      初始人设模板清单（引导学习型 / 空白自定义）读取、套用写入与设置页人设读取/原子保存（`SOUL_MAX_CHARS = 3000`，仅桌面界面可写，不开放 AI 工具）
   vault.rs               Windows Credential Manager 封装：密钥按服务商分槽 `provider.<preset>.api_key`（preset 规范化复用 `is_safe_id`，空或非法回退 `custom`）；旧全局槽 `provider.default.api_key` 仅在活跃入口首次按活跃服务商一次性迁移并随即清理，常规读写/删除严格只操作目标单槽，杜绝跨服务商泄露与删键复活
   db.rs                  SQLite（WAL）多会话、消息、附件索引、记忆修订、工具调用记录、文件修改台账、未读计数、用量日聚合（usage_daily）、Dream 复盘游标（dream_state）与 FTS5 检索（支持空格多词：全词 ≥3 字走 FTS5 AND，短词回退逐词 LIKE AND）
-  policy.rs              伙伴 policy.toml 权限策略读写、缺省兜底、总是允许持久化与恢复默认、核心数据自保路径判定（`is_core_data_path` 覆盖 `agents/{id}/notes/` 及其 `.md`，`recall`/`remember` 恒 `Auto`）
-  skills.rs              {data_dir}/skills/<name>/SKILL.md 扫描、frontmatter 解析与按名读取（防路径穿越）
+  policy.rs              伙伴 policy.toml 权限策略读写、缺省兜底、总是允许持久化与恢复默认、核心数据自保路径判定（`is_core_data_path` 覆盖 `agents/{id}/notes/` 及其 `.md`，`recall`/`remember` 恒 `Auto`）；`save_skill` 无论 `workspace`/`global` 恒 `Ask` 且不可设为总是允许；`enable_skill`/`disable_skill` 幂等维护 `enabled_skills`
+  skills.rs              {data_dir}/skills/<name>/SKILL.md 扫描、frontmatter 解析与按名读取（防路径穿越）；设置页创建/更新技能（名称/说明/正文安全校验、YAML 双引号转义往返一致、同名原子覆写、新技能安全目录 slug + 防重名）与移入系统回收站删除（目录型删整目录、扁平单文件删单文件，支持注入 `trash_fn` 单测）
   workspace.rs           伙伴专属工作区初始化、防重名 slug 与路径规范化/越界校验
   attachments.rs         附件纯内存暂存（StagedBlob：字节 + SHA-256）、blobs/{sha256}.{ext} 去重落盘、图片缩放重编码、文本与 PDF 提取、受控读取（双路径兼容旧版按会话目录）
   memory.rs              伙伴 MEMORY.md 三分区解析、进程内文件锁、容量守卫、隐私过滤、Prompt Injection 轻量拦截、标准化去重、热记忆硬截断（`truncate_memory_for_prompt`，2400 字）与双层撤销
@@ -70,10 +70,10 @@ crates/uare-engine       纯 Rust 对话能力层（零 UI 依赖）
   shell.rs               run_shell 子进程执行：tokio::process 零轮询异步读取（512KB 上限、UTF-8）、超时与取消经 tokio::select! 联动 taskkill 强杀进程树
   web.rs                 fetch_url（async）：仅 http/https、传输层自定义 DNS 解析器拦截内网/回环/混合地址（防 DNS Rebinding）、字面量 IP 逐跳复检、最多 5 跳、2MB 流式上限与 HTML 正文提取
   client.rs              OpenAI 兼容流式 SSE（复用全局 reqwest::Client）、tools/tool_calls 多步循环（步数上限取自 `[engine]`）、只读工具波次并发（上限 4，写/删/命令为屏障，写回顺序确定）、110K 启发式滑窗与 400 超长砍半重试、旧工具结果折叠（保留最近 6 条原文）、3 轮确定性熔断、多模态装配与中文报错
-  tools.rs               受控工具 10 只（list_dir/read_file/search_text/write_file/delete_file/run_shell/fetch_url/read_skill/recall/remember）：`recall` 只读免批（聚合冷本子与伙伴历史对话，4000 字封顶），`remember` 受控写入但免弹窗（落盘 `memory_revisions` 且 `message_id = 0`，记录 `pending_revision_ids` 与 `wrote_hot_memory`）；自身 Send+Sync 的异步 ToolSession（policy RwLock / hashes Mutex，阻塞 I/O 走 spawn_blocking）、路径内存写锁、SHA-256 防覆写与回收站删除抽象
+  tools.rs               受控工具 11 只（list_dir/read_file/search_text/write_file/delete_file/run_shell/fetch_url/read_skill/save_skill/recall/remember）：`recall` 只读免批（聚合冷本子与伙伴历史对话，4000 字封顶），`remember` 受控写入但免弹窗（落盘 `memory_revisions` 且 `message_id = 0`，记录 `pending_revision_ids` 与 `wrote_hot_memory`），`save_skill` 需审批确认后原子保存并自动为当前伙伴启用且永不免批；自身 Send+Sync 的异步 ToolSession（policy RwLock / hashes Mutex，阻塞 I/O 走 spawn_blocking）、路径内存写锁、SHA-256 防覆写与回收站删除抽象
   memory_extractor.rs    零成本门控（`PERIODIC_ROUNDS = 6`）与后台记忆抽取器；提示词注入当天日期，recent 条目强制 `[YYYY-MM-DD]` 前缀，发现完结或超 30 天条目主动产出 `remove`
   dream.rs               桌面版事件驱动 Dream 复盘：按 `agent_id` 进程内防重入 Guard；自动门禁 `should_auto_dream`（`auto_remember` + 跨自然日 + 新增用户轮数 ≥ `AUTO_DREAM_MIN_USER_ROUNDS = 6`）；`build_dream_digest` 按会话分组拼净文本（单条 ≤300 字、整体 8000 字封顶从最新保留）；单次 800 token / 35 秒高门槛调用（三段参数降级），解析 JSON 后走 `memory::apply_and_record` 与 `notes::apply_note_op_and_record`（`conversation_id = "__dream__"`、`message_id = 0`），仅成功才推进游标并记 `usage_daily`
-  runner.rs              零 UI 依赖的会话编排层：prepare_turn / run_turn / run_memory_extraction、RunnerToolBridge（会话级写入授权、总是允许持久化、审计落库、删除不可免批）、ApprovalGate 与 RunnerHooks（PersistDecision、`on_memory_updated`）反转依赖、api_key 由调用方注入；`remember` 修订在助手消息落库后经 `attach_memory_revisions_to_message` 绑定真实 `message_id`，本轮 `wrote_hot_memory == true` 时跳过后台自动抽取避免重复写入
+  runner.rs              零 UI 依赖的会话编排层：prepare_turn / run_turn / run_memory_extraction、RunnerToolBridge（会话级写入授权、总是允许持久化、审计落库、删除不可免批；`save_skill` 收到 `AllowAlways`/`AllowSessionWrite` 一律降级为仅本次放行且永不持久化）、ApprovalGate 与 RunnerHooks（PersistDecision、`on_memory_updated`）反转依赖、api_key 由调用方注入；`remember` 修订在助手消息落库后经 `attach_memory_revisions_to_message` 绑定真实 `message_id`，本轮 `wrote_hot_memory == true` 时跳过后台自动抽取避免重复写入
 templates/default-kit    编译内嵌的官方底模（无隐私、无私人路径）
 ```
 
@@ -133,6 +133,7 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - **Phase P2-D（TASK-UARE-UPDATER-TRAY）**：接入官方 `tauri-plugin-updater`，更新流程全收口 Rust 侧（`updater.rs`：启动 5 秒后后台静默检查、便携版发现新版只进 `PortableAvailable` 并打开下载页、安装版自动后台下载 + Ed25519 验签后进 `ReadyToRestart`、`uare://update_status` 事件与 4 个极简 IPC）；签名发布分离：`tauri.conf.json` 保持 `createUpdaterArtifacts = false`（本地无私钥可编译），CI 用 `tauri.release.conf.json` 叠加开启并注入 `TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)`；托盘图标新增 `unread ↔ 全透明` 双态 550ms 闪动（单例 `CancellationToken`，5 处严格停闪），窗口仍可见但失焦继续闪任务栏、藏入托盘改为闪托盘图标；前端只在 `⋯` 亮绿点、设置页底部加版本区，无催更弹窗。
 - **Phase P1-A（TASK-UARE-P1A-MEMORY-CORE）**：四层记忆底座——热记忆护栏（标准化去重、轻量 Prompt Injection 拦截、注入硬截断 2400 字）、三页冷本子 `notes.rs`、`memory_revisions.target` 幂等迁移、新工具 `recall` / `remember`（工具集 8→10，免审批卡）、`prompt.rs` 冷区「诚实与边界」铁律 + 冷本子计数指针、`policy.rs` 核心数据自保扩展到 `notes/*.md`、记忆抽屉四分页与滚动条/文本溢出修复、`MessageStream` 撤销前缀按 `target` 分流。
 - **Phase P1-B（TASK-UARE-P1B-DREAM-REVIEW）**：桌面版事件驱动 Dream 复盘——`chat.db` 增量建 `dream_state` 游标表；`uare-engine/src/dream.rs` 按 `agent_id` 防重入、自动门禁（跨自然日 + 6 轮用户消息 + 自动记忆开启）、8000 字全景 Digest、单次高门槛复盘调用（热记忆清理/合并，冷本子只记里程碑/教训/点子），成功才落盘并推进游标；启动 8 秒后静默尝试 + `MemoryDrawer` 自动记忆卡片内「整理复盘」按钮与极轻灰 `上次整理` 日期；顺手收口 P1-A 五条 P2（`recall` 纳入只读并发白名单、`parse_line` 只认 `* ` 前缀、跨页搜索按 `(matched, date, idx)` 降序、`search_agent_history` 多词查询、注入正则只拦后接角色劫持词的句式）。
+- **Phase P2（TASK-UARE-P2-SKILL-SOUL）**：工具集 10→11 新增受控 `save_skill`（恒需内联审批，`workspace`/`global` 均可用且永不可「总是允许」或「本轮允许改文件」；确认后落盘并自动为当前伙伴启用）；设置抽屉升级为人设可视化微调（前 3 行预览 + 编辑上限 3000 字，界面直写、不开放 AI 工具）与技能卡片内新建/查看/编辑/回收站删除（保存后自动启用，删除从 `enabled_skills` 摘除）；`ApprovalCard` 为保存技能渲染专属友好文案且仅「暂不保存 / 保存并启用」两键；零新增依赖、零 SQLite Schema 变更。
 - **v0.2+**：记忆、技能、卡片等扩展，均须先过本宪法红线审查。
 
 ## 9. 变更纪律
@@ -142,6 +143,8 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - 每次改动以真实命令输出为准：`cargo fmt --check`、`cargo check`、`cargo test`、前端 `typecheck` / `build`、Tauri 本地验证。
 
 ## 10. 决策记录
+
+- Phase P2（TASK-UARE-P2-SKILL-SOUL）：新增 `save_skill` 为第 11 只受控工具（名称 ≤64 字且禁路径分隔符/控制字符，说明 ≤500 字，正文 ≤16000 字，复用 `is_private`/`is_prompt_injection` 拦截），`GlobalPolicy::action_for` 与 `AgentPolicy::action_for` 对其恒返回 `Ask` 且 `is_askable_tool` 不收录，`runner.rs` 收到 `AllowSessionWrite`/`AllowAlways` 一律降级为仅本次放行且不落盘持久化；审批卡对 `save_skill` 只显示「暂不保存 / 保存并启用」；`skills.rs` 的 frontmatter 统一双引号转义保证 `parse_skill_text` 往返一致，同名保存原子覆写原路径以保留辅助脚本，新技能以 ASCII slug + 防重名目录落盘，删除移入系统回收站（Windows/macOS/Linux 各自命令，测试注入 `trash_fn`）；`soul_templates.rs` 新增 `read_soul`/`save_soul`（`SOUL_MAX_CHARS = 3000`，`write_atomic`，不新增任何 AI 工具）并将 `apply_soul_template` 升级为原子写；设置抽屉人设卡片改前 3 行预览 + 「查看与微调」编辑器（计数超限标红禁存），技能卡片内新建/查看/编辑/删除二次确认，界面文案去除 `SKILL.md`/`SOUL.md`/`frontmatter` 黑话；新增 IPC `save_agent_soul`/`get_skill_detail`/`save_skill_manual`/`delete_skill_manual`；零新增 Cargo/npm 依赖、零 SQLite Schema 变更、未改 §1–§11 编号。
 
 - TASK-UARE-MULTI-PROVIDER-MODELS：凭据由单一全局槽升级为按服务商分槽 `provider.<preset>.api_key`（`preset` 规范化复用 `is_safe_id`、≤64、空或非法回退 `custom`）；旧槽 `provider.default.api_key` 首次按活跃服务商一次性迁移并随即清理，此后单槽严格隔离防跨服务商泄露（`load_provider_api_key`/`has_provider_api_key`/`delete_provider_api_key` 只操作目标单槽，活跃入口才是唯一迁移触发点），旧 `save_api_key`/`load_api_key`/`has_api_key`/`delete_api_key` 保留兼容单测；`config.toml` 增量追加 `#[serde(default)] provider_profiles: BTreeMap<String, ProviderProfile>`（仅 `base_url`/`model`，`deny_unknown_fields` 拒绝任何 `api_key` 字段），`test_and_save_provider` 同步写 `cfg.provider` 与 `provider_profiles`，且 `api_key` 留空时调用 `load_provider_api_key(&preset)` 复用本地已存密钥；`uare-engine/src/provider.rs` 新增 `list_provider_models`（复用 `shared_llm_client()`，`GET <base_url>/models`，8 秒超时，解析 `data[].id` 去空去重字典序）；桌面壳所有密钥读取点（`send_message`/`retry_reply`/记忆抽取/`run_dream_now`/自动 Dream/`get_bootstrap_state`）统一按活跃 `cfg.provider.preset` 读取分槽，新增 IPC `get_provider_profiles` / `list_provider_models` / `clear_provider_api_key`（仅当所有已知服务商均无密钥时 `all_cleared = true`）并保留旧 `clear_api_key`；前端 `providers.ts` 每预设补 `models` 静态推荐保底，`SettingsDrawer` 模型页签：已连接服务商下拉选项追加「（已连接）」、切换时回填 `profiles` 或预设默认值、已存密钥时密钥框禁用置灰并清空（placeholder「已保存本地密钥，无需重填」）、「清除当前密钥」仅对已存预留并走内联二次确认且仅 `all_cleared` 才回退引导页、模型栏改为可手输 + 可展开下拉组合框（`max-h-[220px] overflow-y-auto overflow-x-hidden scroll-thin`，已选与推荐置顶、其余按字典序，选中行高亮加粗 + `✓`，动态列表按 preset 会话内缓存、失败静默退回静态清单）；零新增依赖、零主聊天窗按钮、未改 §1–§11 编号。
 

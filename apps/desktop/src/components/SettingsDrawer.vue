@@ -10,6 +10,7 @@ import {
   type ProviderConfig,
   type ProviderProfile,
   type ReasoningEffort,
+  type SkillDetail,
   type SkillMeta,
   type SoulTemplate,
   type UpdateStatus,
@@ -81,8 +82,42 @@ const confirmOpen = ref(false);
 const confirmChecked = ref(false);
 const soulTemplates = ref<SoulTemplate[]>([]);
 const soulText = ref("");
+const soulDraft = ref("");
+const soulExpanded = ref(false);
+const savingSoul = ref(false);
 const pendingTemplate = ref<SoulTemplate | null>(null);
 const applyingSoul = ref(false);
+
+const SOUL_MAX_CHARS = 3000;
+const SKILL_DESCRIPTION_MAX_CHARS = 500;
+const SKILL_NAME_MAX_CHARS = 64;
+const SKILL_CONTENT_MAX_CHARS = 16000;
+
+const soulPreview = computed(() =>
+  soulText.value
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, 3)
+    .join("\n"),
+);
+const soulCharCount = computed(() => Array.from(soulDraft.value).length);
+const soulOverLimit = computed(() => soulCharCount.value > SOUL_MAX_CHARS);
+const soulBlank = computed(() => soulDraft.value.trim().length === 0);
+const soulCanSave = computed(
+  () => !savingSoul.value && !soulOverLimit.value && !soulBlank.value && soulDraft.value !== soulText.value,
+);
+
+const skillView = ref<"list" | "edit">("list");
+const skillEditing = ref(false);
+const skillLoading = ref(false);
+const skillSaving = ref(false);
+const skillDeleting = ref(false);
+const skillDeleteConfirm = ref(false);
+const skillError = ref("");
+const skillName = ref("");
+const skillDescription = ref("");
+const skillContent = ref("");
 const nameDraft = ref(props.activeName);
 const savingName = ref(false);
 const avatarBusy = ref(false);
@@ -486,6 +521,107 @@ async function openSkillsDir() {
   }
 }
 
+function resetSkillEditor() {
+  skillName.value = "";
+  skillDescription.value = "";
+  skillContent.value = "";
+  skillError.value = "";
+  skillDeleteConfirm.value = false;
+}
+
+function startNewSkill() {
+  skillEditing.value = false;
+  resetSkillEditor();
+  skillView.value = "edit";
+}
+
+async function openSkill(skill: SkillMeta) {
+  if (skillLoading.value) return;
+  skillEditing.value = true;
+  resetSkillEditor();
+  skillView.value = "edit";
+  skillLoading.value = true;
+  try {
+    const detail: SkillDetail = await api.getSkillDetail(skill.name);
+    skillName.value = detail.name;
+    skillDescription.value = detail.description;
+    skillContent.value = detail.content;
+  } catch (err) {
+    skillView.value = "list";
+    emit("toast", errorText(err));
+  } finally {
+    skillLoading.value = false;
+  }
+}
+
+function backToSkills() {
+  if (skillSaving.value || skillDeleting.value) return;
+  resetSkillEditor();
+  skillView.value = "list";
+}
+
+async function saveSkill() {
+  if (skillSaving.value || skillLoading.value) return;
+  const name = skillName.value.trim();
+  const description = skillDescription.value.trim();
+  const content = skillContent.value.trim();
+  if (!name) {
+    skillError.value = "请填写技能名称。";
+    return;
+  }
+  if (Array.from(name).length > SKILL_NAME_MAX_CHARS) {
+    skillError.value = `技能名称最多 ${SKILL_NAME_MAX_CHARS} 个字。`;
+    return;
+  }
+  if (!description) {
+    skillError.value = "请填写一句话说明。";
+    return;
+  }
+  if (Array.from(description).length > SKILL_DESCRIPTION_MAX_CHARS) {
+    skillError.value = `一句话说明最多 ${SKILL_DESCRIPTION_MAX_CHARS} 个字。`;
+    return;
+  }
+  if (!content) {
+    skillError.value = "请填写技能步骤。";
+    return;
+  }
+  if (Array.from(content).length > SKILL_CONTENT_MAX_CHARS) {
+    skillError.value = `技能步骤最多 ${SKILL_CONTENT_MAX_CHARS} 个字。`;
+    return;
+  }
+  skillSaving.value = true;
+  skillError.value = "";
+  try {
+    const meta = await api.saveSkillManual(props.activeId, name, description, content);
+    await loadPolicy();
+    resetSkillEditor();
+    skillView.value = "list";
+    emit("toast", `已保存并启用技能「${meta.name}」`);
+  } catch (err) {
+    skillError.value = errorText(err);
+  } finally {
+    skillSaving.value = false;
+  }
+}
+
+async function deleteSkill() {
+  if (skillDeleting.value || skillSaving.value || !skillEditing.value) return;
+  const name = skillName.value;
+  skillDeleting.value = true;
+  skillError.value = "";
+  try {
+    await api.deleteSkillManual(props.activeId, name);
+    await loadPolicy();
+    resetSkillEditor();
+    skillView.value = "list";
+    emit("toast", `已删除技能「${name}」，可从回收站恢复`);
+  } catch (err) {
+    skillError.value = errorText(err);
+  } finally {
+    skillDeleting.value = false;
+  }
+}
+
 async function applyScope(next: PermissionScope) {
   scopeSaving.value = true;
   try {
@@ -552,6 +688,12 @@ watch(
     if (!value) {
       cancelGlobal();
       cancelTemplate();
+      soulExpanded.value = false;
+      soulDraft.value = soulText.value;
+      if (skillView.value === "edit" && !skillSaving.value && !skillDeleting.value) {
+        resetSkillEditor();
+        skillView.value = "list";
+      }
     }
   },
 );
@@ -605,9 +747,42 @@ async function loadSoul() {
   if (!props.activeId) return;
   try {
     soulText.value = await api.readAgentSoul(props.activeId);
+    soulDraft.value = soulText.value;
   } catch (err) {
     soulText.value = "";
+    soulDraft.value = "";
     emit("toast", errorText(err));
+  }
+}
+
+function toggleSoulEditor() {
+  if (soulExpanded.value) {
+    soulDraft.value = soulText.value;
+    soulExpanded.value = false;
+    return;
+  }
+  soulDraft.value = soulText.value;
+  soulExpanded.value = true;
+}
+
+function cancelSoulEdit() {
+  soulDraft.value = soulText.value;
+  soulExpanded.value = false;
+}
+
+async function saveSoul() {
+  if (savingSoul.value || soulOverLimit.value || soulBlank.value) return;
+  savingSoul.value = true;
+  try {
+    const saved = await api.saveAgentSoul(props.activeId, soulDraft.value);
+    soulText.value = saved;
+    soulDraft.value = saved;
+    soulExpanded.value = false;
+    emit("toast", "人设已保存");
+  } catch (err) {
+    emit("toast", errorText(err));
+  } finally {
+    savingSoul.value = false;
   }
 }
 
@@ -629,7 +804,8 @@ async function applyTemplate(template: SoulTemplate) {
   applyingSoul.value = true;
   try {
     await api.applySoulTemplate(props.activeId, template.id);
-    soulText.value = template.content;
+    soulText.value = await api.readAgentSoul(props.activeId);
+    soulDraft.value = soulText.value;
     pendingTemplate.value = null;
     emit("toast", `已套用「${template.name}」人设模板`);
   } catch (err) {
@@ -952,20 +1128,79 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
           <h2 class="mb-2 text-[12px] font-medium text-muted">人设</h2>
           <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
             <p class="text-[11px] leading-relaxed text-muted">
-              套用初始模板会替换「{{ activeName }}」当前的 SOUL.md 人设。
+              你可以随时查看和微调当前人设，也可以套用初始模板重新开始。
             </p>
-            <div class="mt-2 grid grid-cols-2 gap-2">
-              <button
-                v-for="template in soulTemplates"
-                :key="template.id"
-                type="button"
-                class="rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] font-medium text-ink transition-colors hover:bg-canvas disabled:opacity-60"
-                :disabled="applyingSoul"
-                :title="template.description"
-                @click="chooseTemplate(template)"
+            <div v-if="!soulExpanded" class="mt-2">
+              <p
+                v-if="soulPreview"
+                class="rounded-[var(--radius-sm)] border border-line bg-canvas px-2.5 py-2 text-[11px] leading-relaxed whitespace-pre-wrap text-muted"
               >
-                {{ template.name }}
+                {{ soulPreview }}
+              </p>
+              <p v-else class="text-[11px] leading-relaxed text-muted">还没有人设内容。</p>
+              <button
+                type="button"
+                class="mt-2 rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] font-medium text-ink transition-colors hover:bg-canvas"
+                @click="toggleSoulEditor"
+              >
+                查看与微调
               </button>
+            </div>
+            <div v-else class="mt-2">
+              <textarea
+                v-model="soulDraft"
+                rows="8"
+                spellcheck="false"
+                class="scroll-thin w-full resize-y rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-2 font-mono text-[11px] leading-[18px] text-ink outline-none focus:border-accent"
+                :disabled="savingSoul"
+              ></textarea>
+              <div class="mt-1.5 flex items-center justify-between gap-2">
+                <span
+                  class="text-[11px]"
+                  :class="soulOverLimit ? 'font-medium text-[#B91C1C]' : 'text-muted'"
+                >
+                  {{ soulCharCount }} / {{ SOUL_MAX_CHARS }} 字
+                </span>
+                <div class="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    class="rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1 text-[11px] text-ink transition-colors hover:bg-canvas disabled:opacity-50"
+                    :disabled="savingSoul"
+                    @click="cancelSoulEdit"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    class="rounded-[var(--radius-sm)] bg-accent px-3 py-1 text-[11px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-40"
+                    :disabled="!soulCanSave"
+                    @click="saveSoul"
+                  >
+                    保存
+                  </button>
+                </div>
+              </div>
+              <p v-if="soulOverLimit" class="mt-1 text-[11px] leading-relaxed text-[#B91C1C]">
+                超过 3000 字上限了，精简一下再保存；具体流程可以沉淀到技能里。
+              </p>
+            </div>
+            <div class="mt-3 border-t border-line pt-2.5">
+              <p class="text-[11px] leading-relaxed text-muted">
+                套用初始模板会替换「{{ activeName }}」当前的人设。
+              </p>
+              <div class="mt-2 grid grid-cols-2 gap-2">
+                <button
+                  v-for="template in soulTemplates"
+                  :key="template.id"
+                  type="button"
+                  class="rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] font-medium text-ink transition-colors hover:bg-canvas disabled:opacity-60"
+                  :disabled="applyingSoul"
+                  :title="template.description"
+                  @click="chooseTemplate(template)"
+                >
+                  {{ template.name }}
+                </button>
+              </div>
             </div>
           </div>
         </section>
@@ -1046,43 +1281,176 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
           </div>
         </section>
         <section>
-          <h2 class="mb-2 text-[12px] font-medium text-muted">技能</h2>
-          <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
-            <p v-if="availableSkills.length === 0" class="text-[11px] leading-relaxed text-muted">
-              暂无技能，把含 SKILL.md 的文件夹（或单个 .md 文件）放进技能目录即可
-            </p>
-            <div v-else class="space-y-2">
-              <label
-                v-for="skill in availableSkills"
-                :key="skill.name"
-                class="flex cursor-pointer items-start gap-2 text-[12px] leading-relaxed"
-              >
-                <input
-                  type="checkbox"
-                  class="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[#18181b]"
-                  :checked="skillEnabled(skill.name)"
-                  :disabled="savingSkills"
-                  @change="toggleSkill(skill.name)"
-                />
-                <span class="min-w-0 flex-1">
-                  <span class="block font-medium text-ink">{{ skill.name }}</span>
-                  <span
-                    v-if="skill.description"
-                    class="block text-[11px] text-muted skill-desc"
-                    :title="skill.description"
-                  >
-                    {{ skill.description }}
-                  </span>
-                </span>
-              </label>
-            </div>
+          <div class="mb-2 flex items-center justify-between">
+            <h2 class="text-[12px] font-medium text-muted">技能</h2>
             <button
+              v-if="skillView === 'list'"
               type="button"
-              class="mt-2.5 flex h-8 w-full items-center justify-center rounded-[var(--radius-sm)] border border-line bg-white text-[12px] font-medium text-ink transition-colors hover:bg-canvas"
-              @click="openSkillsDir"
+              class="rounded-[var(--radius-sm)] border border-line bg-white px-2 py-1 text-[11px] font-medium text-ink transition-colors hover:bg-canvas"
+              @click="startNewSkill"
             >
-              打开技能目录
+              + 新建
             </button>
+          </div>
+          <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
+            <template v-if="skillView === 'list'">
+              <p v-if="availableSkills.length === 0" class="text-[11px] leading-relaxed text-muted">
+                还没有技能。聊顺一套固定流程后可以让伙伴帮你沉淀，或点右上角新建。
+              </p>
+              <div v-else class="space-y-2">
+                <div
+                  v-for="skill in availableSkills"
+                  :key="skill.name"
+                  class="flex items-start gap-2 text-[12px] leading-relaxed"
+                >
+                  <input
+                    type="checkbox"
+                    class="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[#18181b]"
+                    :checked="skillEnabled(skill.name)"
+                    :disabled="savingSkills"
+                    :aria-label="`启用技能 ${skill.name}`"
+                    @change="toggleSkill(skill.name)"
+                  />
+                  <div class="min-w-0 flex-1">
+                    <p class="break-all font-medium text-ink">{{ skill.name }}</p>
+                    <p
+                      v-if="skill.description"
+                      class="text-[11px] text-muted skill-desc"
+                      :title="skill.description"
+                    >
+                      {{ skill.description }}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    class="shrink-0 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px] text-muted transition-colors hover:bg-canvas hover:text-ink"
+                    @click="openSkill(skill)"
+                  >
+                    查看
+                  </button>
+                </div>
+              </div>
+              <button
+                type="button"
+                class="mt-2.5 flex h-8 w-full items-center justify-center rounded-[var(--radius-sm)] border border-line bg-white text-[12px] font-medium text-ink transition-colors hover:bg-canvas"
+                @click="openSkillsDir"
+              >
+                打开技能目录
+              </button>
+            </template>
+            <template v-else>
+              <button
+                type="button"
+                class="mb-2 text-[11px] font-medium text-muted transition-colors hover:text-ink disabled:opacity-50"
+                :disabled="skillSaving || skillDeleting"
+                @click="backToSkills"
+              >
+                ← 返回列表
+              </button>
+              <p v-if="skillLoading" class="py-4 text-center text-[11px] text-muted">正在读取…</p>
+              <template v-else>
+                <label class="mb-1 block text-[11px] text-muted" for="drawer-skill-name">
+                  技能名称
+                </label>
+                <input
+                  id="drawer-skill-name"
+                  v-model="skillName"
+                  type="text"
+                  autocomplete="off"
+                  :maxlength="SKILL_NAME_MAX_CHARS"
+                  :readonly="skillEditing"
+                  :class="
+                    skillEditing
+                      ? 'bg-canvas text-muted'
+                      : 'bg-white text-ink focus:border-accent'
+                  "
+                  placeholder="给技能起个简短明确的名字"
+                  class="mb-2 w-full rounded-[var(--radius-sm)] border border-line px-2.5 py-1.5 text-[12px] outline-none placeholder:text-muted/60"
+                  :disabled="skillSaving || skillDeleting"
+                />
+                <label class="mb-1 block text-[11px] text-muted" for="drawer-skill-description">
+                  一句话说明
+                </label>
+                <input
+                  id="drawer-skill-description"
+                  v-model="skillDescription"
+                  type="text"
+                  autocomplete="off"
+                  :maxlength="SKILL_DESCRIPTION_MAX_CHARS"
+                  placeholder="这个技能用来做什么、什么时候用"
+                  class="mb-2 w-full rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
+                  :disabled="skillSaving || skillDeleting"
+                />
+                <label class="mb-1 block text-[11px] text-muted" for="drawer-skill-content">
+                  技能步骤
+                </label>
+                <textarea
+                  id="drawer-skill-content"
+                  v-model="skillContent"
+                  rows="10"
+                  spellcheck="false"
+                  placeholder="写清楚每一步怎么做"
+                  class="scroll-thin w-full resize-y rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-2 text-[12px] leading-relaxed text-ink outline-none placeholder:text-muted/60 focus:border-accent"
+                  :disabled="skillSaving || skillDeleting"
+                ></textarea>
+                <p v-if="skillError" class="mt-1.5 text-[11px] leading-relaxed text-[#B91C1C]">
+                  {{ skillError }}
+                </p>
+                <div class="mt-2.5 flex items-center justify-end gap-1.5">
+                  <button
+                    v-if="skillEditing"
+                    type="button"
+                    class="mr-auto rounded-[var(--radius-sm)] border border-[#FCA5A5] bg-white px-2.5 py-1.5 text-[12px] text-[#B91C1C] transition-colors hover:bg-[#FEF2F2] disabled:opacity-50"
+                    :disabled="skillSaving || skillDeleting"
+                    @click="skillDeleteConfirm = true"
+                  >
+                    删除
+                  </button>
+                  <button
+                    type="button"
+                    class="rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink transition-colors hover:bg-canvas disabled:opacity-50"
+                    :disabled="skillSaving || skillDeleting"
+                    @click="backToSkills"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    class="rounded-[var(--radius-sm)] bg-accent px-3 py-1.5 text-[12px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-40"
+                    :disabled="skillSaving || skillDeleting"
+                    @click="saveSkill"
+                  >
+                    保存
+                  </button>
+                </div>
+                <div
+                  v-if="skillDeleteConfirm"
+                  class="mt-2 rounded-[var(--radius-sm)] border border-[#FCA5A5] bg-[#FEF2F2] px-2.5 py-2"
+                >
+                  <p class="text-[11px] leading-relaxed text-[#991B1B]">
+                    删除技能将移入回收站，确认删除？
+                  </p>
+                  <div class="mt-1.5 flex justify-end gap-1.5">
+                    <button
+                      type="button"
+                      class="rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1 text-[11px] text-ink transition-colors hover:bg-canvas disabled:opacity-50"
+                      :disabled="skillDeleting"
+                      @click="skillDeleteConfirm = false"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded-[var(--radius-sm)] bg-[#B91C1C] px-2.5 py-1 text-[11px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-40"
+                      :disabled="skillDeleting"
+                      @click="deleteSkill"
+                    >
+                      确认删除
+                    </button>
+                  </div>
+                </div>
+              </template>
+            </template>
           </div>
         </section>
       </template>
