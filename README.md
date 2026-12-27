@@ -80,7 +80,7 @@ uAre 的想法很单纯：**把底下的骨架焊牢，把界面做回一个干�
 - **命令**：`run_shell`（仅全局可见时可用，默认 30 秒超时、上限 120 秒，超时或取消强杀进程树）
 - **网页**：`fetch_url`（仅 http/https，DNS 与每跳重定向双重 SSRF 拦截，正文提取，2MB 上限）
 - **技能**：`read_skill`（`skills/<name>/SKILL.md` 或平铺 `skills/<name>.md`；系统提示里只放一行索引、按需读全文，不浪费 Prompt Cache）
-- **模型**：内置 DeepSeek / 火山方舟 / 硅基流动 / OpenAI 预设，也可填任意 OpenAI 兼容地址
+- **模型**：内置 DeepSeek / 火山方舟 / 硅基流动 / NVIDIA NIM（GLM 免费）/ OpenAI 预设，也可填任意 OpenAI 兼容地址
 
 ### 它现在不做什么
 
@@ -217,7 +217,7 @@ First launch seeds a single persona (`小芽`) with two starter templates — **
 - **Shell**: `run_shell` (Global mode only, 30s default timeout, 120s max, kills the process tree)
 - **Web**: `fetch_url` (http/https only, DNS + per-hop redirect SSRF checks, text extraction, 2MB cap)
 - **Skills**: `read_skill` (`skills/<name>/SKILL.md` folders or flat `skills/<name>.md`; only an index line goes into the system prompt, full text loaded on demand to preserve Prompt Cache)
-- **Models**: DeepSeek / Volcengine Ark / SiliconFlow / OpenAI presets, or any OpenAI-compatible endpoint
+- **Models**: DeepSeek / Volcengine Ark / SiliconFlow / NVIDIA NIM (free GLM) / OpenAI presets, or any OpenAI-compatible endpoint
 
 ### What it doesn't do (yet)
 

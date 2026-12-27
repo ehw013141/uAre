@@ -25,6 +25,12 @@ export const providerPresets: ProviderPreset[] = [
     model: "deepseek-ai/DeepSeek-V3",
   },
   {
+    id: "nvidia",
+    label: "NVIDIA NIM（GLM 免费）",
+    base_url: "https://integrate.api.nvidia.com/v1",
+    model: "z-ai/glm-5.3-flash",
+  },
+  {
     id: "openai",
     label: "OpenAI",
     base_url: "https://api.openai.com/v1",
