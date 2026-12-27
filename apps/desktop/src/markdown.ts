@@ -15,6 +15,14 @@ if (defaultFence) {
   };
 }
 
+const defaultLinkOpen = md.renderer.rules.link_open;
+
+md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
+  tokens[idx].attrSet("rel", "noopener noreferrer");
+  if (defaultLinkOpen) return defaultLinkOpen(tokens, idx, options, env, self);
+  return self.renderToken(tokens, idx, options);
+};
+
 export function renderMarkdown(text: string): string {
   return md.render(text);
 }

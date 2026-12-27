@@ -482,6 +482,7 @@ export const api = {
   checkForUpdate: () => invoke<UpdateStatus>("check_for_update"),
   installReadyUpdate: () => invoke<void>("install_ready_update"),
   openReleasePage: (url: string) => invoke<void>("open_release_page", { url }),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
 };
 
 export function errorText(err: unknown): string {

@@ -274,7 +274,7 @@ pub fn open_release_page(url: &str) -> Result<(), String> {
     spawn.map_err(|_| "没能打开浏览器，请稍后再试。".to_string())
 }
 
-fn open_in_browser(url: &str) -> std::io::Result<()> {
+pub(crate) fn open_in_browser(url: &str) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     let spawn = Command::new("rundll32")
         .args(["url.dll,FileProtocolHandler", url])

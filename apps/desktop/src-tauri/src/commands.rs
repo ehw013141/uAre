@@ -1156,6 +1156,43 @@ pub fn open_release_page(url: String) -> Result<(), String> {
     updater::open_release_page(&url)
 }
 
+const INVALID_EXTERNAL_URL: &str = "出于安全原因，仅支持打开 http 或 https 网页链接。";
+
+/// 校验外部网页链接：只放行 http/https，拒绝空白、控制字符与双引号（防止 Windows 参数拆分）。
+pub(crate) fn validate_external_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    if url.is_empty() || url.len() > 4096 {
+        return Err(INVALID_EXTERNAL_URL.to_string());
+    }
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '"')
+    {
+        return Err(INVALID_EXTERNAL_URL.to_string());
+    }
+    let bytes = url.as_bytes();
+    let rest = if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        &url[7..]
+    } else if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        &url[8..]
+    } else {
+        return Err(INVALID_EXTERNAL_URL.to_string());
+    };
+    match rest.chars().next() {
+        None | Some('/') | Some('?') | Some('#') | Some(':') => {
+            return Err(INVALID_EXTERNAL_URL.to_string());
+        }
+        Some(_) => {}
+    }
+    Ok(url.to_string())
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let valid = validate_external_url(&url)?;
+    updater::open_in_browser(&valid).map_err(|_| "没能打开默认浏览器，请稍后再试。".to_string())
+}
+
 #[tauri::command]
 pub async fn set_sidebar_collapsed(window: WebviewWindow, collapsed: bool) -> Result<(), String> {
     const SIDEBAR_WIDTH: f64 = 210.0;
@@ -1859,4 +1896,45 @@ pub async fn retry_reply(
         conversation,
         user_message: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_external_url_accepts_http_and_https() {
+        for url in [
+            "https://example.com",
+            "https://example.com/path?a=1&b=2#top",
+            "http://127.0.0.1:8080/test",
+            "HTTPS://GITHUB.COM/ehw013141/uAre",
+        ] {
+            assert_eq!(validate_external_url(url), Ok(url.to_string()), "{url}");
+        }
+    }
+
+    #[test]
+    fn validate_external_url_rejects_unsafe_input() {
+        let too_long = format!("https://example.com/{}", "a".repeat(4096));
+        for url in [
+            "",
+            "   ",
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+            "mailto:a@b.com",
+            "https://",
+            "https:///path",
+            "https://example.com/a b",
+            "https://example.com/a\nb",
+            "https://example.com/?q=\"x\"",
+            too_long.as_str(),
+        ] {
+            assert_eq!(
+                validate_external_url(url),
+                Err(INVALID_EXTERNAL_URL.to_string()),
+                "{url}"
+            );
+        }
+    }
 }

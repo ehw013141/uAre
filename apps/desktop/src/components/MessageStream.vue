@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
-import { attachmentAssetUrl, type AgentMeta, type AttachmentRecord, type ApprovalDecision, type GenerationPhase, type MemoryRevision, type PendingApproval } from "../api";
+import { api, attachmentAssetUrl, errorText, type AgentMeta, type AttachmentRecord, type ApprovalDecision, type GenerationPhase, type MemoryRevision, type PendingApproval } from "../api";
 import { phaseText, type Bubble } from "../composables/useChatRuntime";
 import { renderMarkdown } from "../markdown";
 import AgentAvatar from "./AgentAvatar.vue";
@@ -205,7 +205,29 @@ onUnmounted(() => {
   clearAllCopyTimers();
 });
 
+function handleAnchorNavigation(event: MouseEvent): boolean {
+  const anchor = (event.target as HTMLElement | null)?.closest(
+    "a[href]",
+  ) as HTMLAnchorElement | null;
+  if (!anchor) return false;
+  // 链接一律不在当前 WebView 窗口跳转，统一交给系统默认浏览器处理
+  event.preventDefault();
+  const rawHref = anchor.getAttribute("href")?.trim() ?? "";
+  if (!rawHref || rawHref.startsWith("#")) return true;
+  if (/^https?:\/\//i.test(rawHref)) {
+    void api.openExternalUrl(rawHref).catch((err) => emit("toast", errorText(err)));
+  } else {
+    emit("toast", "出于安全原因，仅支持打开网页链接");
+  }
+  return true;
+}
+
+function onContentAuxClick(event: MouseEvent) {
+  if (event.button === 1) handleAnchorNavigation(event);
+}
+
 async function onContentClick(event: MouseEvent) {
+  if (handleAnchorNavigation(event)) return;
   const target = event.target as HTMLElement | null;
   const button = target?.closest(".code-copy") as HTMLButtonElement | null;
   if (button) {
@@ -269,6 +291,7 @@ defineExpose({ scrollToBottom });
     class="scroll-thin min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-4"
     @scroll="onScroll"
     @click="onContentClick"
+    @auxclick="onContentAuxClick"
   >
     <div ref="contentRef" class="space-y-3">
     <div

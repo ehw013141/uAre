@@ -233,6 +233,7 @@ pub fn run() {
             commands::check_for_update,
             commands::install_ready_update,
             commands::open_release_page,
+            commands::open_external_url,
             commands::get_usage_summary,
             commands::clear_usage_summary
         ])
