@@ -75,7 +75,8 @@ impl GlobalPolicy {
             "write_file" => self.write_file,
             "delete_file" => self.delete_file,
             "run_shell" => self.run_shell,
-            "read_skill" => ToolPolicyAction::Auto,
+            // 只读免批的 recall 与受控免弹窗的 remember 永不走审批卡。
+            "read_skill" | "recall" | "remember" => ToolPolicyAction::Auto,
             _ => ToolPolicyAction::Ask,
         }
     }
@@ -230,6 +231,13 @@ pub fn set_enabled_skills(
 }
 
 pub fn is_protected_data_path(data_dir: &Path, target: &Path) -> bool {
+    is_core_data_path(data_dir, target)
+}
+
+/// 核心数据自保范围：data_dir 内除 `workspaces/` 之外的一切路径，明确覆盖
+/// `agents/{id}/MEMORY.md`、`agents/{id}/notes/` 目录及其下所有 `.md` 文件，
+/// 确保 `write_file` / `delete_file` 无法绕过 `remember` 护栏。
+pub fn is_core_data_path(data_dir: &Path, target: &Path) -> bool {
     let root = normalize_abs(data_dir);
     let workspaces = root.join(crate::workspace::WORKSPACES_DIR);
     if path_within(&workspaces, target) {
@@ -276,6 +284,16 @@ mod tests {
         assert!(!policy.needs_approval("run_shell"));
         assert!(!policy.needs_approval("fetch_url"));
         assert!(!policy.needs_approval("read_skill"));
+        assert_eq!(policy.action_for("recall"), ToolPolicyAction::Auto);
+        assert_eq!(policy.action_for("remember"), ToolPolicyAction::Auto);
+        assert_eq!(
+            GlobalPolicy::default().action_for("recall"),
+            ToolPolicyAction::Auto
+        );
+        assert_eq!(
+            GlobalPolicy::default().action_for("remember"),
+            ToolPolicyAction::Auto
+        );
         assert_eq!(policy.action_for("write_file"), ToolPolicyAction::Auto);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -381,6 +399,21 @@ mod tests {
         assert!(is_protected_data_path(
             &dir,
             &dir.join("attachments/x/a.png")
+        ));
+        assert!(is_core_data_path(&dir, &dir.join("agents/default/notes")));
+        for page in [
+            "agents/default/notes/journal.md",
+            "agents/default/notes/lessons.md",
+            "agents/default/notes/ideas.md",
+        ] {
+            assert!(
+                is_core_data_path(&dir, &dir.join(page)),
+                "{page} should be core-protected"
+            );
+        }
+        assert!(is_core_data_path(
+            &dir,
+            &dir.join("agents/default/MEMORY.md")
         ));
         assert!(!is_protected_data_path(
             &dir,

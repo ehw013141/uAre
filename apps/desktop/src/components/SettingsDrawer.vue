@@ -719,7 +719,7 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
       </div>
     </div>
 
-    <div ref="scrollEl" class="flex-1 space-y-6 overflow-y-auto px-4 py-4">
+    <div ref="scrollEl" class="scroll-thin flex-1 space-y-6 overflow-x-hidden overflow-y-auto px-4 py-4">
       <template v-if="activeTab === 'partner'">
         <section v-if="presets.length > 1">
           <h2 class="mb-2 text-[12px] font-medium text-muted">切换伙伴</h2>
@@ -1203,7 +1203,7 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
               </p>
               <p
                 v-if="updateStatus.notes"
-                class="mt-1 max-h-16 overflow-y-auto whitespace-pre-wrap text-[11px] leading-relaxed text-muted"
+                class="scroll-thin mt-1 max-h-16 overflow-x-hidden overflow-y-auto whitespace-pre-wrap break-words text-[11px] leading-relaxed text-muted [overflow-wrap:anywhere]"
               >
                 {{ updateStatus.notes }}
               </p>

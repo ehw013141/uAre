@@ -7,6 +7,19 @@ import AgentAvatar from "./AgentAvatar.vue";
 import ToolActivityBar from "./ToolActivityBar.vue";
 import ApprovalCard from "./ApprovalCard.vue";
 
+function revisionPrefix(revision: MemoryRevision | null): string {
+  switch (revision?.target) {
+    case "journal":
+      return "已记纪事";
+    case "lessons":
+      return "已记教训";
+    case "ideas":
+      return "已记点子";
+    default:
+      return "已记住";
+  }
+}
+
 const props = defineProps<{
   messages: Bubble[];
   agent: AgentMeta;
@@ -392,7 +405,9 @@ defineExpose({ scrollToBottom });
         v-if="message.role === 'assistant' && revisionFor(message.messageId)"
         class="ml-[38px] flex items-center gap-1.5 rounded-[var(--radius-xs)] bg-[#F2F4F7] px-2.5 py-0.5 text-[12px] leading-[18px] text-muted"
       >
-        <span class="max-w-[260px] truncate">已记住：{{ revisionFor(message.messageId)?.summary }}</span>
+        <span class="max-w-[260px] truncate">
+          {{ revisionPrefix(revisionFor(message.messageId)) }}：{{ revisionFor(message.messageId)?.summary }}
+        </span>
         <button
           type="button"
           class="shrink-0 text-[12px] font-medium text-accent hover:underline"

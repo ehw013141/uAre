@@ -25,6 +25,7 @@ use uare_storage::db::{
     ChatDb, Conversation, MemoryRevision, Message, MessageToolCall, UsageSummary,
 };
 use uare_storage::memory::{self, MemoryDoc, MEMORY_SOFT_LIMIT};
+use uare_storage::notes::{self, NoteItem, NoteKind};
 use uare_storage::policy::{
     load_policy, reset_agent_policy_defaults as storage_reset_policy_defaults, set_enabled_skills,
     set_policy_scope, PermissionScope,
@@ -391,7 +392,9 @@ pub fn undo_memory_revision(
     revision_id: String,
 ) -> Result<MemoryRevision, String> {
     let paths = AppPaths::resolve();
-    let revision = memory::undo_revision(&paths.data_dir, &state.db, &revision_id).map_err(msg)?;
+    // 按 revision.target 分流：热记忆撤回到 MEMORY.md，冷本子撤回到对应 notes/*.md。
+    let revision =
+        notes::undo_revision_any(&paths.data_dir, &state.db, &revision_id).map_err(msg)?;
     let _ = app.emit(
         MEMORY_UPDATED_EVENT,
         MemoryUpdatedPayload {
@@ -400,6 +403,56 @@ pub fn undo_memory_revision(
         },
     );
     Ok(revision)
+}
+
+/// 冷本子条目（三页笔记本）的 IPC 视图，与前端 `AgentNoteItem` 对齐。
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct AgentNoteView {
+    #[serde(default)]
+    pub date: String,
+    pub text: String,
+}
+
+impl From<NoteItem> for AgentNoteView {
+    fn from(item: NoteItem) -> Self {
+        Self {
+            date: item.date,
+            text: item.text,
+        }
+    }
+}
+
+fn parse_note_kind(kind: &str) -> Result<NoteKind, String> {
+    NoteKind::parse(kind.trim()).ok_or_else(|| "笔记本子编号不合法，已经拦下来了。".to_string())
+}
+
+#[tauri::command]
+pub fn get_agent_notes(agent_id: String, kind: String) -> Result<Vec<AgentNoteView>, String> {
+    let paths = AppPaths::resolve();
+    let kind = parse_note_kind(&kind)?;
+    let items = notes::read_notes(&paths.data_dir, &agent_id, kind).map_err(msg)?;
+    Ok(items.into_iter().map(AgentNoteView::from).collect())
+}
+
+#[tauri::command]
+pub fn save_agent_notes(
+    agent_id: String,
+    kind: String,
+    items: Vec<AgentNoteView>,
+) -> Result<Vec<AgentNoteView>, String> {
+    let paths = AppPaths::resolve();
+    let kind = parse_note_kind(&kind)?;
+    let (today, _) = runner::local_usage_dates();
+    let raw: Vec<NoteItem> = items
+        .into_iter()
+        .map(|view| NoteItem {
+            date: view.date,
+            text: view.text,
+        })
+        .collect();
+    let saved =
+        notes::save_notes_manual(&paths.data_dir, &agent_id, kind, &raw, &today).map_err(msg)?;
+    Ok(saved.into_iter().map(AgentNoteView::from).collect())
 }
 
 /// 老用户兼容：已有引导完成标记或历史对话时，自动视为已完成初始化并回写配置。
@@ -1202,6 +1255,16 @@ impl RunnerHooks for DesktopRunnerHooks {
             increment_unread: notice.increment_unread,
         }
     }
+
+    fn on_memory_updated(&self, revision: &MemoryRevision) {
+        let _ = self.app.emit(
+            MEMORY_UPDATED_EVENT,
+            MemoryUpdatedPayload {
+                conversation_id: self.conversation_id.clone(),
+                revision: revision.clone(),
+            },
+        );
+    }
 }
 
 /// RAII 预约托管：未显式 `disarm` 时在 `Drop` 中释放生成位，避免错误路径漏清理。
@@ -1483,7 +1546,13 @@ async fn run_generation_task(app: AppHandle, prepared: PreparedGeneration) {
                 emit_completion_notice(&app, &conversation_id, total_unread, notice);
                 if trigger_memory {
                     if let Some(assistant_id) = outcome.message_id {
-                        spawn_memory_extraction(app.clone(), conversation_id.clone(), assistant_id);
+                        if !outcome.wrote_hot_memory {
+                            spawn_memory_extraction(
+                                app.clone(),
+                                conversation_id.clone(),
+                                assistant_id,
+                            );
+                        }
                     }
                 }
             }

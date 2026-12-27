@@ -203,6 +203,8 @@ pub fn run() {
             commands::remove_staged_attachment,
             commands::read_attachment_preview,
             commands::get_memory,
+            commands::get_agent_notes,
+            commands::save_agent_notes,
             commands::save_memory,
             commands::set_auto_remember,
             commands::get_memory_revisions,

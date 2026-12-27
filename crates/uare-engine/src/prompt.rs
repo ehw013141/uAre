@@ -5,6 +5,13 @@ use crate::EngineError;
 
 pub const ONBOARDING_THRESHOLD: i64 = 3;
 
+/// 冷区「诚实与边界铁律」：紧跟身份/模型行，吃满前缀缓存。
+const HONESTY_SECTION: &str = "# 诚实与边界
+
+- 只用当前已挂载的工具；没实读过的文件、没跑过的命令、没查证过的旧事，不许编造细节。
+- 记忆里没有的旧事、旧坑或备选点子，先调用 recall 查阅，查不到就直说没查到。
+- 用户明确要求记住、修改、删除记忆或记笔记时，必须实际调用 remember 并照工具回执答复，不能不调用就口头答应「已记住」「已删除」。";
+
 pub fn completes_onboarding(agent_id: &str, completed: bool, prior_user_count: i64) -> bool {
     agent_id == "default" && !completed && prior_user_count + 1 >= ONBOARDING_THRESHOLD
 }
@@ -108,6 +115,7 @@ pub fn build_system_prompt(
         model.trim()
     };
     sections.push(format!("当前运行在 uAre 桌面端，底层模型为：{model_name}"));
+    sections.push(HONESTY_SECTION.to_string());
     sections.push(permission_section(data_dir, agent_id, policy));
     if let Some(skills) = skills_section(data_dir, policy) {
         sections.push(skills);
@@ -120,7 +128,16 @@ pub fn build_system_prompt(
             sections.push(format!("# 新手引导（当前阶段有效）\n\n{onboarding}"));
         }
     }
-    let memory = read_optional(&root.join("MEMORY.md"));
+    // 热区：冷本子计数指针（仅当三页冷本子有条目时出现，约 35 token）。
+    let counts = uare_storage::notes::note_counts(data_dir, agent_id);
+    if counts.total() > 0 {
+        sections.push(format!(
+            "本地笔记本现有：合作纪事 {} 条、踩坑教训 {} 条、灵感点子 {} 条。回顾旧事、避坑或翻找想法时调用 recall 查阅。",
+            counts.journal, counts.lessons, counts.ideas
+        ));
+    }
+    let memory =
+        uare_storage::memory::truncate_memory_for_prompt(&read_optional(&root.join("MEMORY.md")));
     if !memory.is_empty() {
         sections.push(format!(
             "# 长期记忆\n\n以下内容供你自然参考，不要逐条复述：\n\n{memory}"
@@ -269,6 +286,60 @@ mod tests {
         assert!(prompt.contains("当前权限模式：全局可见"));
         assert!(prompt.contains("专属工作区："));
         assert!(prompt.ends_with("对方喜欢简短回复") || prompt.ends_with("长期记忆"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn honesty_rules_sit_right_after_model_line() {
+        let dir = temp_dir("honesty");
+        let prompt = build(&dir, "default", true, 5, "deepseek-chat").unwrap();
+        let model_at = prompt.find("底层模型为：deepseek-chat").unwrap();
+        let honesty_at = prompt.find("# 诚实与边界").unwrap();
+        let permission_at = prompt.find("# 文件权限").unwrap();
+        assert!(model_at < honesty_at && honesty_at < permission_at);
+        assert!(prompt.contains("recall"));
+        assert!(prompt.contains("remember"));
+        assert!(prompt.contains("不许编造细节") || prompt.contains("不许编造"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notes_pointer_only_appears_when_notes_exist() {
+        let dir = temp_dir("notes-pointer");
+        let before = build(&dir, "default", true, 5, "deepseek-chat").unwrap();
+        assert!(!before.contains("本地笔记本现有"));
+        assert!(!dir.join("agents/default/notes").exists());
+
+        fs::create_dir_all(dir.join("agents/default/notes")).unwrap();
+        fs::write(
+            dir.join("agents/default/notes/journal.md"),
+            "- [2026-12-20] 第一次一起发版\n- [2026-12-21] 一起修了更新脚本\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("agents/default/notes/ideas.md"),
+            "- [2026-12-22] 做个本地图表工具\n",
+        )
+        .unwrap();
+        let after = build(&dir, "default", true, 5, "deepseek-chat").unwrap();
+        assert!(after.contains("本地笔记本现有：合作纪事 2 条、踩坑教训 0 条、灵感点子 1 条。"));
+        assert!(after.contains("调用 recall 查阅"));
+        let pointer_at = after.find("本地笔记本现有").unwrap();
+        let memory_at = after.find("# 长期记忆").unwrap();
+        assert!(pointer_at < memory_at);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_memory_is_truncated_before_injection() {
+        let dir = temp_dir("truncate");
+        let long = "很".repeat(2600);
+        fs::write(dir.join("agents/default/MEMORY.md"), &long).unwrap();
+        let prompt = build(&dir, "default", true, 5, "deepseek-chat").unwrap();
+        assert!(prompt.contains("[注：记忆文件超出上限，已截断尾部]"));
+        let marker_at = prompt.find("[注：记忆文件超出上限").unwrap();
+        let injected = &prompt[prompt.find("# 长期记忆").unwrap()..marker_at];
+        assert!(injected.chars().count() <= 2400 + 40);
         let _ = fs::remove_dir_all(&dir);
     }
 

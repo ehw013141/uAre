@@ -57,21 +57,22 @@ crates/uare-storage      纯同步本地存储层（无网络与异步运行时�
   soul_templates.rs      初始人设模板清单（引导学习型 / 空白自定义）读取与套用写入
   vault.rs               Windows Credential Manager 封装
   db.rs                  SQLite（WAL）多会话、消息、附件索引、记忆修订、工具调用记录、文件修改台账、未读计数、用量日聚合（usage_daily）与 FTS5 检索
-  policy.rs              伙伴 policy.toml 权限策略读写、缺省兜底、总是允许持久化与恢复默认、核心数据自保路径判定
+  policy.rs              伙伴 policy.toml 权限策略读写、缺省兜底、总是允许持久化与恢复默认、核心数据自保路径判定（`is_core_data_path` 覆盖 `agents/{id}/notes/` 及其 `.md`，`recall`/`remember` 恒 `Auto`）
   skills.rs              {data_dir}/skills/<name>/SKILL.md 扫描、frontmatter 解析与按名读取（防路径穿越）
   workspace.rs           伙伴专属工作区初始化、防重名 slug 与路径规范化/越界校验
   attachments.rs         附件纯内存暂存（StagedBlob：字节 + SHA-256）、blobs/{sha256}.{ext} 去重落盘、图片缩放重编码、文本与 PDF 提取、受控读取（双路径兼容旧版按会话目录）
-  memory.rs              伙伴 MEMORY.md 三分区解析、进程内文件锁、容量守卫、隐私过滤与双层撤销
+  memory.rs              伙伴 MEMORY.md 三分区解析、进程内文件锁、容量守卫、隐私过滤、Prompt Injection 轻量拦截、标准化去重、热记忆硬截断（`truncate_memory_for_prompt`，2400 字）与双层撤销
+  notes.rs               三页冷本子纯文本存储（`agents/{id}/notes/{journal,lessons,ideas}.md`，每条 `- [YYYY-MM-DD] 内容` ≤300 字）：计数/读取/增删改/搜索（多词命中优先，空查询仅单一本子返最近 N 条）/手动保存/按 `target` 分流撤销
 crates/uare-engine       纯 Rust 对话能力层（零 UI 依赖）
   provider.rs            模型服务 10 秒探针与 test_and_save_provider（仅 2xx 才写凭据与 config.toml，原属 uare-storage）
-  prompt.rs              系统提示词组装（冷→热排布稳定前缀：SOUL → 身份段「你当前的名字是：{agent.name}。」→ 模型元信息 → 文件权限 → 已启用技能 → 当前日期 → 新手引导 → 长期记忆，利于 Prompt Cache 命中）、policy 由调用方读一次传入
+  prompt.rs              系统提示词组装（冷→热排布稳定前缀：SOUL → 身份段「你当前的名字是：{agent.name}。」→ 模型元信息 → 「诚实与边界」铁律 → 文件权限 → 已启用技能 → 当前日期 → 新手引导 → 冷本子计数指针（有条目才出现）→ 长期记忆（经 `truncate_memory_for_prompt` 硬截断），利于 Prompt Cache 命中）、policy 由调用方读一次传入
   sanitizer.rs           双路隐藏思维链流式清洗状态机
   shell.rs               run_shell 子进程执行：tokio::process 零轮询异步读取（512KB 上限、UTF-8）、超时与取消经 tokio::select! 联动 taskkill 强杀进程树
   web.rs                 fetch_url（async）：仅 http/https、传输层自定义 DNS 解析器拦截内网/回环/混合地址（防 DNS Rebinding）、字面量 IP 逐跳复检、最多 5 跳、2MB 流式上限与 HTML 正文提取
   client.rs              OpenAI 兼容流式 SSE（复用全局 reqwest::Client）、tools/tool_calls 多步循环（步数上限取自 `[engine]`）、只读工具波次并发（上限 4，写/删/命令为屏障，写回顺序确定）、110K 启发式滑窗与 400 超长砍半重试、旧工具结果折叠（保留最近 6 条原文）、3 轮确定性熔断、多模态装配与中文报错
-  tools.rs               受控工具（list_dir/read_file/search_text/write_file/delete_file/run_shell/fetch_url/read_skill）、自身 Send+Sync 的异步 ToolSession（policy RwLock / hashes Mutex，阻塞 I/O 走 spawn_blocking）、路径内存写锁、SHA-256 防覆写与回收站删除抽象
-  memory_extractor.rs    零成本门控与后台记忆抽取器
-  runner.rs              零 UI 依赖的会话编排层：prepare_turn / run_turn / run_memory_extraction、RunnerToolBridge（会话级写入授权、总是允许持久化、审计落库、删除不可免批）、ApprovalGate 与 RunnerHooks（PersistDecision）反转依赖、api_key 由调用方注入
+  tools.rs               受控工具 10 只（list_dir/read_file/search_text/write_file/delete_file/run_shell/fetch_url/read_skill/recall/remember）：`recall` 只读免批（聚合冷本子与伙伴历史对话，4000 字封顶），`remember` 受控写入但免弹窗（落盘 `memory_revisions` 且 `message_id = 0`，记录 `pending_revision_ids` 与 `wrote_hot_memory`）；自身 Send+Sync 的异步 ToolSession（policy RwLock / hashes Mutex，阻塞 I/O 走 spawn_blocking）、路径内存写锁、SHA-256 防覆写与回收站删除抽象
+  memory_extractor.rs    零成本门控（`PERIODIC_ROUNDS = 6`）与后台记忆抽取器；提示词注入当天日期，recent 条目强制 `[YYYY-MM-DD]` 前缀，发现完结或超 30 天条目主动产出 `remove`
+  runner.rs              零 UI 依赖的会话编排层：prepare_turn / run_turn / run_memory_extraction、RunnerToolBridge（会话级写入授权、总是允许持久化、审计落库、删除不可免批）、ApprovalGate 与 RunnerHooks（PersistDecision、`on_memory_updated`）反转依赖、api_key 由调用方注入；`remember` 修订在助手消息落库后经 `attach_memory_revisions_to_message` 绑定真实 `message_id`，本轮 `wrote_hot_memory == true` 时跳过后台自动抽取避免重复写入
 templates/default-kit    编译内嵌的官方底模（无隐私、无私人路径）
 ```
 
@@ -84,10 +85,11 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 ├── config.toml
 ├── agents/
 │   └── default/  agent.toml  SOUL.md  onboarding.md  MEMORY.md  policy.toml  avatar.{png|jpg|webp}（可选）
+│       └── notes/  journal.md  lessons.md  ideas.md（三页冷本子，按需创建，不预建空文件）
 ├── skills/       本地技能目录（预留）
 ├── workspaces/   伙伴专属工作区（{agent_id}/，静默创建；workspace 权限仅限此处）
 └── data/
-    ├── chat.db       对话、消息、附件索引、记忆修订与用量日聚合 usage_daily（SQLite WAL）
+    ├── chat.db       对话、消息、附件索引、记忆修订（`memory_revisions.target` 区分 memory / journal / lessons / ideas）与用量日聚合 usage_daily（SQLite WAL）
     └── attachments/  附件文件
         ├── blobs/              新版去重存储：{sha256}.{ext}（内容寻址，删会话按引用计数清理）
         └── {conversation_id}/  旧版历史附件（只读兼容，仍可读取、分叉拷贝与随会话删除）
@@ -126,6 +128,7 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - **Phase P2-B（TASK-UARE-P2B）**：会话编排下沉 `uare-engine::runner`（零 Tauri 依赖，`api_key` 由调用方注入），`commands.rs` 瘦身为纯 IPC 转发与桌面适配壳；最近 3 轮用户图片收敛为 `ACTIVE_IMAGE_USER_ROUNDS` 单一事实源；`client.rs` 400 重试折叠载荷同步写回收口；补齐脱离 Tauri 的引擎端到端集成测试。
 - **Phase P2-C（TASK-UARE-UX-AVATAR-ONBOARDING）**：`config.toml` `[active]` 增量追加 `setup_completed`；`agent.toml` 增量追加可选 `avatar`（仅文件名）并由读取时 mtime 填充 `avatar_version`；`uare-asset` 新增 `/agent-avatar/<agent_id>` 只读路由；伙伴头像上传（`image` crate 中心方裁 256×256，含透明通道存 PNG，其余 85% JPEG，原子落盘并清理旧扩展名）、清除与改名 IPC；`prompt.rs` 身份段注入当前名字；模板 `SOUL.md`/`onboarding.md` 去除「小芽」硬编码，默认名仅在引导留空或跳过时启用；首次引导改两步式（连接模型 → 起名字/头像/人设）并支持清除本地密钥回到引导；任务栏/输入区改 WeChat 风格贴底滚动与「回到底部」悬浮胶囊。零新依赖、零 DB Schema 变更、无自动更新。
 - **Phase P2-D（TASK-UARE-UPDATER-TRAY）**：接入官方 `tauri-plugin-updater`，更新流程全收口 Rust 侧（`updater.rs`：启动 5 秒后后台静默检查、便携版发现新版只进 `PortableAvailable` 并打开下载页、安装版自动后台下载 + Ed25519 验签后进 `ReadyToRestart`、`uare://update_status` 事件与 4 个极简 IPC）；签名发布分离：`tauri.conf.json` 保持 `createUpdaterArtifacts = false`（本地无私钥可编译），CI 用 `tauri.release.conf.json` 叠加开启并注入 `TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)`；托盘图标新增 `unread ↔ 全透明` 双态 550ms 闪动（单例 `CancellationToken`，5 处严格停闪），窗口仍可见但失焦继续闪任务栏、藏入托盘改为闪托盘图标；前端只在 `⋯` 亮绿点、设置页底部加版本区，无催更弹窗。
+- **Phase P1-A（TASK-UARE-P1A-MEMORY-CORE）**：四层记忆底座——热记忆护栏（标准化去重、轻量 Prompt Injection 拦截、注入硬截断 2400 字）、三页冷本子 `notes.rs`、`memory_revisions.target` 幂等迁移、新工具 `recall` / `remember`（工具集 8→10，免审批卡）、`prompt.rs` 冷区「诚实与边界」铁律 + 冷本子计数指针、`policy.rs` 核心数据自保扩展到 `notes/*.md`、记忆抽屉四分页与滚动条/文本溢出修复、`MessageStream` 撤销前缀按 `target` 分流。
 - **v0.2+**：记忆、技能、卡片等扩展，均须先过本宪法红线审查。
 
 ## 9. 变更纪律
@@ -135,6 +138,8 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - 每次改动以真实命令输出为准：`cargo fmt --check`、`cargo check`、`cargo test`、前端 `typecheck` / `build`、Tauri 本地验证。
 
 ## 10. 决策记录
+
+- TASK-UARE-P1A-MEMORY-CORE：`memory_revisions` 幂等追加 `target TEXT NOT NULL DEFAULT 'memory'`（旧库零新表零新依赖），`MemoryRevision.target` 驱动撤销分流 `notes::undo_revision_any`；新建 `crates/uare-storage/src/notes.rs`（三页冷本子纯文本，日期由调用方注入——`uare-storage` 无 `chrono`，复用 `memory::agent_lock` 进程内锁与原子写）；`tools.rs` 新增只读免批 `recall`（`scope: all|history|journal|lessons|ideas`，`limit` 默认 8 上限 20，输出 4000 字封顶）与受控免弹窗 `remember`（`target: memory|journal|lessons|ideas`，`op: add|replace|remove`，免审批卡 + 回复下方可撤销小条），落盘修订先以 `message_id = 0` 记录，助手消息落库后由 `runner` 绑定真实 `message_id` 并推送 `uare://memory_updated`；本轮用 `remember` 写过热记忆则跳过 `run_memory_extraction` 避免双写；`PERIODIC_ROUNDS` 4→6，`build_extractor_messages` 新增 `today` 日期注入与过滤准则；`prompt.rs` 在模型元信息后新增冷区「诚实与边界」，热区新增冷本子计数指针与 `truncate_memory_for_prompt`；新增 IPC `get_agent_notes` / `save_agent_notes`，`MemoryDrawer` 顶部四格分段（长期记忆 | 纪事 | 教训 | 点子），条目文本 `min-w-0 flex-1 break-words [overflow-wrap:anywhere]`、近期事列表限高 168px 内部滚动、冷本子列表限高 340px，`SettingsDrawer` 滚动容器补 `scroll-thin overflow-x-hidden`；未改任何 `Cargo.toml` / 锁文件 / 依赖，未在主聊天窗新增顶级按钮。
 
 - TASK-UARE-UI-LAYOUT-PHILOSOPHY：UI 人机交互哲学正式入宪（新增 §11，不动 §1–§10 编号）；`MessageStream` 滚动容器复用 `scroll-thin`，AI 回复列宽由 `max-w-[78%]` 改为 `max-w-[calc(100%-76px)]`，与左侧头像区（`16px + 28px + 10px = 54px`）严格对称，用户气泡仍为 `max-w-[78%]`；设置入口按心智模型拆流——左下角单齿轮直达「系统设置（模型 / 通用）」，顶栏 `⋯` 专管「伙伴设置（伙伴 / 能力）」，`SettingsDrawer` 新增 `mode?: "partner" | "system"` 并用互斥 `v-if` 链隔离四页签；更新绿点由 `⋯` 迁至左下角齿轮与侧栏收起态 `☰` 按钮，设置内仅在「通用」页签保留；错误横幅「去检查密钥 / 去换个模型」继续走 `openSettings("model")` 直达系统设置 → 模型；零后端、零契约、零依赖改动。
 

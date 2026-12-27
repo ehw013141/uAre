@@ -71,8 +71,26 @@ pub struct MemoryRevision {
     pub ops_json: String,
     pub before_markdown: String,
     pub after_markdown: String,
+    /// 修订落点：`memory` 表示 MEMORY.md，`journal` / `lessons` / `ideas` 表示三页冷本子。
+    #[serde(default = "default_revision_target")]
+    pub target: String,
     pub undone: bool,
     pub created_at: i64,
+}
+
+fn default_revision_target() -> String {
+    "memory".to_string()
+}
+
+/// 伙伴级历史检索命中（`recall` 工具使用）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistorySearchHit {
+    pub conversation_id: String,
+    pub conversation_title: String,
+    pub message_id: i64,
+    pub role: String,
+    pub created_at: i64,
+    pub snippet: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -312,8 +330,7 @@ fn map_attachment(row: &Row<'_>) -> rusqlite::Result<Attachment> {
     })
 }
 
-const REVISION_COLUMNS: &str =
-    "id, agent_id, conversation_id, message_id, summary, ops_json, before_markdown, after_markdown, undone, created_at";
+const REVISION_COLUMNS: &str = "id, agent_id, conversation_id, message_id, summary, ops_json, before_markdown, after_markdown, undone, created_at, target";
 
 fn map_revision(row: &Row<'_>) -> rusqlite::Result<MemoryRevision> {
     Ok(MemoryRevision {
@@ -327,6 +344,7 @@ fn map_revision(row: &Row<'_>) -> rusqlite::Result<MemoryRevision> {
         after_markdown: row.get(7)?,
         undone: row.get::<_, i64>(8)? != 0,
         created_at: row.get(9)?,
+        target: row.get(10)?,
     })
 }
 
@@ -443,7 +461,8 @@ CREATE TABLE IF NOT EXISTS memory_revisions (
     before_markdown TEXT NOT NULL,
     after_markdown TEXT NOT NULL,
     undone INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    target TEXT NOT NULL DEFAULT 'memory'
 );
 
 CREATE INDEX IF NOT EXISTS idx_revisions_conversation ON memory_revisions(conversation_id);
@@ -492,6 +511,42 @@ const SEARCH_LONG_SQL: &str = "SELECT c.id FROM conversations c
 
 pub const FORK_TITLE_SUFFIX: &str = " · 分支";
 
+const HISTORY_SNIPPET_CHARS: usize = 120;
+
+/// 把历史消息压成一段紧凑片段：折叠空白，过长时围绕命中位置截取窗口。
+fn history_snippet(content: &str, query: &str, max_chars: usize) -> String {
+    let flat = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = flat.chars().collect();
+    let total = chars.len();
+    if total <= max_chars {
+        return flat;
+    }
+    let lower: Vec<char> = flat.to_lowercase().chars().collect();
+    let needle: Vec<char> = query.to_lowercase().chars().collect();
+    let mut hit = None;
+    if !needle.is_empty() && lower.len() >= needle.len() {
+        for start in 0..=(lower.len() - needle.len()) {
+            if lower[start..start + needle.len()] == needle[..] {
+                hit = Some(start);
+                break;
+            }
+        }
+    }
+    let anchor = hit.unwrap_or(0);
+    let from = anchor
+        .saturating_sub(max_chars / 4)
+        .min(total.saturating_sub(max_chars));
+    let to = (from + max_chars).min(total);
+    let mut out: String = chars[from..to].iter().collect();
+    if from > 0 {
+        out.insert(0, '…');
+    }
+    if to < total {
+        out.push('…');
+    }
+    out
+}
+
 fn migrate_conversation_fork(conn: &Connection) -> Result<(), StorageError> {
     for (name, ddl) in [
         (
@@ -524,6 +579,21 @@ fn migrate_unread_count(conn: &Connection) -> Result<(), StorageError> {
     if has_column == 0 {
         conn.execute(
             "ALTER TABLE conversations ADD COLUMN unread_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn migrate_revision_target(conn: &Connection) -> Result<(), StorageError> {
+    let has_column: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('memory_revisions') WHERE name = 'target'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_column == 0 {
+        conn.execute(
+            "ALTER TABLE memory_revisions ADD COLUMN target TEXT NOT NULL DEFAULT 'memory'",
             [],
         )?;
     }
@@ -575,6 +645,7 @@ impl ChatDb {
         migrate_agent_name(&conn)?;
         migrate_unread_count(&conn)?;
         migrate_conversation_fork(&conn)?;
+        migrate_revision_target(&conn)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(conn)),
             path,
@@ -1038,9 +1109,15 @@ impl ChatDb {
 
     pub fn insert_revision(&self, item: &MemoryRevision) -> Result<(), StorageError> {
         let conn = self.conn()?;
-        conn.execute(
-            "INSERT INTO memory_revisions (id, agent_id, conversation_id, message_id, summary, ops_json, before_markdown, after_markdown, undone, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        // 工具调用期落盘的修订暂存为 message_id = 0（等助手消息落库后再 attach），
+        // 此时不存在对应 messages 行，需临时关闭外键校验，插入后立刻恢复。
+        let staged = item.message_id <= 0;
+        if staged {
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        }
+        let inserted = conn.execute(
+            "INSERT INTO memory_revisions (id, agent_id, conversation_id, message_id, summary, ops_json, before_markdown, after_markdown, undone, created_at, target)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 item.id,
                 item.agent_id,
@@ -1051,9 +1128,14 @@ impl ChatDb {
                 item.before_markdown,
                 item.after_markdown,
                 i64::from(item.undone),
-                item.created_at
+                item.created_at,
+                item.target
             ],
-        )?;
+        );
+        if staged {
+            let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        }
+        inserted?;
         let excess: Vec<String> = {
             let mut stmt = conn.prepare(
                 "SELECT id FROM memory_revisions WHERE agent_id = ?1
@@ -1066,6 +1148,117 @@ impl ChatDb {
             conn.execute("DELETE FROM memory_revisions WHERE id = ?1", params![old])?;
         }
         Ok(())
+    }
+
+    /// 把工具调用期暂存的修订记录（message_id = 0）绑定到真实落库的助手消息。
+    pub fn attach_memory_revisions_to_message(
+        &self,
+        revision_ids: &[String],
+        message_id: i64,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn()?;
+        for id in revision_ids {
+            conn.execute(
+                "UPDATE memory_revisions SET message_id = ?1 WHERE id = ?2 AND message_id <= 0",
+                params![message_id, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 基于既有 FTS5（短词回退 LIKE）检索当前伙伴的历史消息，排除当前会话。
+    pub fn search_agent_history(
+        &self,
+        agent_id: &str,
+        exclude_conversation_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<HistorySearchHit>, StorageError> {
+        let query = query.trim();
+        if query.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        let escaped = query
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let mut hits = Vec::new();
+        if query.chars().count() >= 3 {
+            let phrase = format!("\"{}\"", query.replace('"', "\"\""));
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.conversation_id, c.title, m.role, m.created_at, m.content
+                 FROM messages_fts
+                 JOIN messages m ON m.id = messages_fts.rowid
+                 JOIN conversations c ON c.id = m.conversation_id
+                 WHERE messages_fts MATCH ?1
+                   AND c.agent_id = ?2
+                   AND m.conversation_id != ?3
+                 ORDER BY m.created_at DESC, m.id DESC
+                 LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![phrase, agent_id, exclude_conversation_id, limit as i64],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                },
+            )?;
+            for row in rows {
+                let (id, conv_id, title, role, created_at, content) = row?;
+                hits.push(HistorySearchHit {
+                    conversation_id: conv_id,
+                    conversation_title: title,
+                    message_id: id,
+                    role,
+                    created_at,
+                    snippet: history_snippet(&content, query, HISTORY_SNIPPET_CHARS),
+                });
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.conversation_id, c.title, m.role, m.created_at, m.content
+                 FROM messages m
+                 JOIN conversations c ON c.id = m.conversation_id
+                 WHERE m.content LIKE ?1 ESCAPE '\\'
+                   AND c.agent_id = ?2
+                   AND m.conversation_id != ?3
+                 ORDER BY m.created_at DESC, m.id DESC
+                 LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![pattern, agent_id, exclude_conversation_id, limit as i64],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                },
+            )?;
+            for row in rows {
+                let (id, conv_id, title, role, created_at, content) = row?;
+                hits.push(HistorySearchHit {
+                    conversation_id: conv_id,
+                    conversation_title: title,
+                    message_id: id,
+                    role,
+                    created_at,
+                    snippet: history_snippet(&content, query, HISTORY_SNIPPET_CHARS),
+                });
+            }
+        }
+        Ok(hits)
     }
 
     pub fn get_revision(&self, id: &str) -> Result<Option<MemoryRevision>, StorageError> {
@@ -2165,6 +2358,7 @@ mod tests {
             after_markdown: "偏好".to_string(),
             undone: false,
             created_at: 2,
+            target: "memory".to_string(),
         })
         .unwrap();
         db.rename_conversation(&conv.id, "周末计划").unwrap();
@@ -2405,6 +2599,105 @@ mod tests {
             .unwrap()
             .last_message_preview;
         assert_eq!(cleaned, "标题 代码");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revision_target_column_is_added_idempotently_to_legacy_db() {
+        let dir = temp_dir("target-migration");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        {
+            let conn = Connection::open(data.join("chat.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversations (
+                    id TEXT PRIMARY KEY,
+                    agent_id TEXT NOT NULL,
+                    agent_name TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    last_message_preview TEXT NOT NULL,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE memory_revisions (
+                    id TEXT PRIMARY KEY,
+                    agent_id TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    summary TEXT NOT NULL,
+                    ops_json TEXT NOT NULL,
+                    before_markdown TEXT NOT NULL,
+                    after_markdown TEXT NOT NULL,
+                    undone INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+                INSERT INTO memory_revisions VALUES ('old-1', 'default', 'conv-old', 0, '旧修订', '[]', '', '偏好', 0, 1);",
+            )
+            .unwrap();
+        }
+        let db = ChatDb::open(&dir).unwrap();
+        let old = db.get_revision("old-1").unwrap().unwrap();
+        assert_eq!(old.target, "memory");
+        drop(db);
+
+        // 二次打开幂等，不会因为列已存在而失败，旧行仍是默认 memory。
+        let reopened = ChatDb::open(&dir).unwrap();
+        let again = reopened.get_revision("old-1").unwrap().unwrap();
+        assert_eq!(again.target, "memory");
+        let columns: i64 = reopened
+            .conn()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('memory_revisions') WHERE name = 'target'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 1);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_agent_history_finds_other_conversations_only() {
+        let dir = temp_dir("history-search");
+        let db = ChatDb::open(&dir).unwrap();
+        let old = db.create_conversation("default", "小芽", "你好").unwrap();
+        db.rename_conversation(&old.id, "旧计划").unwrap();
+        db.add_user_message(&old.id, "下周三去做牙医复查", "小芽")
+            .unwrap();
+        db.add_assistant_message(&old.id, "好，我记着了", false)
+            .unwrap();
+        let other_agent = db.create_conversation("other", "别人", "别的伙伴").unwrap();
+        db.add_user_message(&other_agent.id, "下周三去做牙医复查", "别人")
+            .unwrap();
+        let current = db.create_conversation("default", "小芽", "新对话").unwrap();
+        db.add_user_message(&current.id, "下周三去做牙医复查", "小芽")
+            .unwrap();
+
+        let hits = db
+            .search_agent_history("default", &current.id, "牙医复查", 8)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].conversation_id, old.id);
+        assert_eq!(hits[0].conversation_title, "旧计划");
+        assert_eq!(hits[0].role, "user");
+        assert!(hits[0].snippet.contains("牙医复查"));
+        assert!(hits[0].created_at > 0);
+
+        let none = db
+            .search_agent_history("default", &current.id, "不存在的词", 8)
+            .unwrap();
+        assert!(none.is_empty());
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

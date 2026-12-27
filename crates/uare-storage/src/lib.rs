@@ -4,6 +4,7 @@ pub mod bootstrap;
 pub mod config;
 pub mod db;
 pub mod memory;
+pub mod notes;
 pub mod paths;
 pub mod policy;
 pub mod skills;

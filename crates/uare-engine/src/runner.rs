@@ -138,6 +138,8 @@ pub trait RunnerHooks: Send + Sync {
     fn on_tool_started(&self, event: ToolStepEvent);
     fn on_tool_finished(&self, event: ToolStepEvent);
     fn before_persist(&self) -> PersistDecision;
+    /// `remember` 落盘的修订已绑定到真实助手消息后回调（默认不发）。
+    fn on_memory_updated(&self, _revision: &MemoryRevision) {}
 }
 
 fn running_summary(tool_name: &str, target_path: &str) -> String {
@@ -150,6 +152,8 @@ fn running_summary(tool_name: &str, target_path: &str) -> String {
         "run_shell" => "正在执行命令",
         "fetch_url" => "正在查看网页",
         "read_skill" => "正在查阅技能",
+        "recall" => "正在翻笔记本",
+        "remember" => "正在记下来",
         _ => "正在处理",
     };
     if target_path.is_empty() {
@@ -375,6 +379,8 @@ pub struct PreparedTurn {
     pub notifications: NotificationsConfig,
     pub user_message: Option<Message>,
     pub trigger_memory: bool,
+    /// 本轮工具会话：承载 `remember` 的待绑定修订与「已写热记忆」标记。
+    pub tool_session: ToolSession,
 }
 
 pub fn prepare_turn(input: TurnInput<'_>) -> Result<PreparedTurn, ErrorGraceful> {
@@ -539,14 +545,15 @@ pub fn prepare_turn(input: TurnInput<'_>) -> Result<PreparedTurn, ErrorGraceful>
     let _ = ensure_workspace(data_dir, &agent.id);
     let tool_session =
         ToolSession::new(data_dir.to_path_buf(), &agent.id, policy, input.path_locks)
-            .with_cancel(input.cancel.clone());
+            .with_cancel(input.cancel.clone())
+            .with_memory_context(db.clone(), &conversation_id);
     let toolkit = Arc::new(RunnerToolBridge {
         data_dir: data_dir.to_path_buf(),
         db: db.clone(),
         conversation_id: conversation_id.to_string(),
         agent_id: agent.id.clone(),
         agent_name: agent.name.clone(),
-        session: tool_session,
+        session: tool_session.clone(),
         hooks: input.hooks,
         approval_gate: input.approval_gate,
         session_write_allowed: AtomicBool::new(false),
@@ -568,6 +575,7 @@ pub fn prepare_turn(input: TurnInput<'_>) -> Result<PreparedTurn, ErrorGraceful>
         notifications: cfg.notifications.clone(),
         user_message,
         trigger_memory: input.new_user_text.is_some(),
+        tool_session,
     })
 }
 
@@ -593,6 +601,8 @@ pub struct TurnOutcome {
     pub last_message_preview: Option<String>,
     pub unread_count: Option<i64>,
     pub total_unread: Option<i64>,
+    /// 本轮 `remember` 是否已经写过长期记忆（是则跳过后台自动抽取，避免重复写）。
+    pub wrote_hot_memory: bool,
 }
 
 impl TurnOutcome {
@@ -606,6 +616,7 @@ impl TurnOutcome {
             last_message_preview: None,
             unread_count: None,
             total_unread: None,
+            wrote_hot_memory: false,
         }
     }
 
@@ -623,6 +634,7 @@ impl TurnOutcome {
                 last_message_preview: Some(conversation.last_message_preview),
                 unread_count: Some(conversation.unread_count),
                 total_unread: Some(total_unread),
+                wrote_hot_memory: false,
             },
             None => Self {
                 status: TurnStatus::Aborted,
@@ -633,6 +645,7 @@ impl TurnOutcome {
                 last_message_preview: None,
                 unread_count: None,
                 total_unread: None,
+                wrote_hot_memory: false,
             },
         }
     }
@@ -647,6 +660,7 @@ impl TurnOutcome {
             last_message_preview: None,
             unread_count: None,
             total_unread: None,
+            wrote_hot_memory: false,
         }
     }
 }
@@ -659,6 +673,7 @@ pub async fn run_turn(db: &ChatDb, prepared: PreparedTurn, hooks: &dyn RunnerHoo
         notifications: _,
         user_message: _,
         trigger_memory: _,
+        tool_session,
     } = prepared;
 
     let result = {
@@ -712,7 +727,7 @@ pub async fn run_turn(db: &ChatDb, prepared: PreparedTurn, hooks: &dyn RunnerHoo
         PersistDecision::Persist { increment_unread } => increment_unread,
     };
 
-    match result {
+    let mut turn_outcome = match result {
         Ok(outcome) if outcome.cancelled => {
             let content = outcome.content;
             let saved = if content.is_empty() {
@@ -726,6 +741,7 @@ pub async fn run_turn(db: &ChatDb, prepared: PreparedTurn, hooks: &dyn RunnerHoo
                 Ok(saved) => {
                     if let Some((message, _, _)) = &saved {
                         let _ = db.attach_tool_calls_to_message(&conversation_id, message.id);
+                        attach_pending_revisions(&db, &tool_session, message.id, hooks);
                     }
                     TurnOutcome::aborted(content, saved)
                 }
@@ -744,6 +760,7 @@ pub async fn run_turn(db: &ChatDb, prepared: PreparedTurn, hooks: &dyn RunnerHoo
             match saved {
                 Ok(Some((message, conversation, total_unread))) => {
                     let _ = db.attach_tool_calls_to_message(&conversation_id, message.id);
+                    attach_pending_revisions(&db, &tool_session, message.id, hooks);
                     TurnOutcome {
                         status: TurnStatus::Completed,
                         content,
@@ -753,6 +770,7 @@ pub async fn run_turn(db: &ChatDb, prepared: PreparedTurn, hooks: &dyn RunnerHoo
                         last_message_preview: Some(conversation.last_message_preview),
                         unread_count: Some(conversation.unread_count),
                         total_unread: Some(total_unread),
+                        wrote_hot_memory: false,
                     }
                 }
                 Ok(None) => {
@@ -782,6 +800,7 @@ pub async fn run_turn(db: &ChatDb, prepared: PreparedTurn, hooks: &dyn RunnerHoo
                                 .unwrap_or(0),
                         ),
                         total_unread: Some(total_unread),
+                        wrote_hot_memory: false,
                     }
                 }
                 Err(err) => TurnOutcome::failed(content, err, None),
@@ -794,10 +813,37 @@ pub async fn run_turn(db: &ChatDb, prepared: PreparedTurn, hooks: &dyn RunnerHoo
                     db.add_assistant_message(&conversation_id, &partial, false)
                 {
                     let _ = db.attach_tool_calls_to_message(&conversation_id, message.id);
+                    attach_pending_revisions(&db, &tool_session, message.id, hooks);
                     message_id = Some(message.id);
                 }
             }
             TurnOutcome::failed(partial, graceful, message_id)
+        }
+    };
+    turn_outcome.wrote_hot_memory = tool_session.wrote_hot_memory();
+    turn_outcome
+}
+
+/// 把本轮 `remember` 暂存的修订（message_id = 0）绑定到真实助手消息，并逐条通知前端。
+fn attach_pending_revisions(
+    db: &ChatDb,
+    session: &ToolSession,
+    message_id: i64,
+    hooks: &dyn RunnerHooks,
+) {
+    let ids = session.take_pending_revision_ids();
+    if ids.is_empty() {
+        return;
+    }
+    if db
+        .attach_memory_revisions_to_message(&ids, message_id)
+        .is_err()
+    {
+        return;
+    }
+    for id in &ids {
+        if let Ok(Some(revision)) = db.get_revision(id) {
+            hooks.on_memory_updated(&revision);
         }
     }
 }

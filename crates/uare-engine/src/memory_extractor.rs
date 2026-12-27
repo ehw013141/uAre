@@ -18,7 +18,8 @@ pub const CLUE_WORDS: [&str; 9] = [
     "叫我",
 ];
 
-pub const MIN_ROUNDS_FOR_PERIODIC: usize = 4;
+/// 周期触发门禁：连续 6 轮没有新记忆时才做一次例行抽取（用户拍板的测试节奏）。
+pub const PERIODIC_ROUNDS: usize = 6;
 pub const MIN_USER_CHARS_FOR_PERIODIC: usize = 8;
 
 pub fn has_clue_word(user_text: &str) -> bool {
@@ -29,8 +30,7 @@ pub fn should_extract(user_text: &str, rounds_since_last: usize) -> bool {
     if has_clue_word(user_text) {
         return true;
     }
-    rounds_since_last >= MIN_ROUNDS_FOR_PERIODIC
-        && user_text.chars().count() >= MIN_USER_CHARS_FOR_PERIODIC
+    rounds_since_last >= PERIODIC_ROUNDS && user_text.chars().count() >= MIN_USER_CHARS_FOR_PERIODIC
 }
 
 pub fn compaction_directive(used_chars: usize) -> Option<String> {
@@ -43,9 +43,13 @@ pub fn compaction_directive(used_chars: usize) -> Option<String> {
     ))
 }
 
-const BASE_SYSTEM: &str = "你负责整理长期记忆。只输出 JSON，格式为 {\"ops\": [{\"op\": \"add\"|\"replace\"|\"remove\", \"category\"?: \"about\"|\"preference\"|\"recent\", \"target\"?: 编号, \"text\"?: \"内容\"}]}。只记录用户主动透露、以后用得上的稳定信息；不要记录一次性闲聊；不要记录密码、密钥、令牌、身份证号、银行卡号。单条不超过 120 字，最多 3 条 ops；没有值得记的就返回 {\"ops\": []}。";
+const BASE_SYSTEM: &str = "你负责整理长期记忆。只输出 JSON，格式为 {\"ops\": [{\"op\": \"add\"|\"replace\"|\"remove\", \"category\"?: \"about\"|\"preference\"|\"recent\", \"target\"?: 编号, \"text\"?: \"内容\"}]}。只记录用户主动透露、以后用得上的稳定信息；严禁记录一次性执行结果、测试过程、工具用法细节；不要记录一次性闲聊；不要记录密码、密钥、令牌、身份证号、银行卡号。recent 分区的每条记录必须以 [YYYY-MM-DD] 日期前缀开头；发现已经完结或超过 30 天的 recent 条目时，要主动输出 remove 把它清理掉。单条不超过 120 字，最多 3 条 ops；没有值得记的就返回 {\"ops\": []}。";
 
-pub fn build_extractor_messages(memory_markdown: &str, dialogue: &str) -> (String, String) {
+pub fn build_extractor_messages(
+    memory_markdown: &str,
+    dialogue: &str,
+    today: &str,
+) -> (String, String) {
     let doc = MemoryDoc::from_markdown(memory_markdown);
     let (numbered, used) = if doc.total_items() == 0 {
         ("（当前记忆为空）".to_string(), 0)
@@ -60,7 +64,7 @@ pub fn build_extractor_messages(memory_markdown: &str, dialogue: &str) -> (Strin
         system.push_str(&directive);
     }
     let user = format!(
-        "当前 MEMORY.md：\n{numbered}\n\n当前占用 {used} / {MEMORY_SOFT_LIMIT} 字符（{}%）\n\n最近对话：\n{dialogue}",
+        "今天是 {today}。\n\n当前 MEMORY.md：\n{numbered}\n\n当前占用 {used} / {MEMORY_SOFT_LIMIT} 字符（{}%）\n\n最近对话：\n{dialogue}",
         used * 100 / MEMORY_SOFT_LIMIT
     );
     (system, user)
@@ -137,7 +141,8 @@ pub async fn extract_ops_with_usage(
     memory_markdown: &str,
     dialogue: &str,
 ) -> Option<(Vec<MemoryOp>, crate::client::TokenUsage)> {
-    let (system, user) = build_extractor_messages(memory_markdown, dialogue);
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let (system, user) = build_extractor_messages(memory_markdown, dialogue, &today);
     let url = chat_completions_url(base_url);
     let client = crate::shared_llm_client();
 
@@ -217,10 +222,23 @@ mod tests {
     }
 
     #[test]
-    fn periodic_gate_requires_four_rounds_and_enough_text() {
-        assert!(!should_extract("这句刚好有八个字", 3));
-        assert!(!should_extract("短短", 4));
-        assert!(should_extract("这句刚好有八个字", 4));
+    fn periodic_gate_requires_six_rounds_and_enough_text() {
+        assert_eq!(PERIODIC_ROUNDS, 6);
+        assert!(!should_extract("这句刚好有八个字", 4));
+        assert!(!should_extract("这句刚好有八个字", 5));
+        assert!(!should_extract("短短", 6));
+        assert!(should_extract("这句刚好有八个字", 6));
+    }
+
+    #[test]
+    fn today_is_injected_and_recent_items_require_date_prefix() {
+        let (system, user) =
+            build_extractor_messages("## 关于你\n- 我叫阿泽\n", "用户：你好", "2026-12-27");
+        assert!(system.contains("[YYYY-MM-DD]"));
+        assert!(system.contains("30 天"));
+        assert!(system.contains("一次性执行结果"));
+        assert!(system.contains("工具用法细节"));
+        assert!(user.starts_with("今天是 2026-12-27。"), "{user}");
     }
 
     #[test]
@@ -242,7 +260,7 @@ mod tests {
     #[test]
     fn injects_compaction_directive_at_ninety_percent() {
         let low = "## 关于你\n- 我叫阿泽\n";
-        let (system_low, user_low) = build_extractor_messages(low, "用户：你好");
+        let (system_low, user_low) = build_extractor_messages(low, "用户：你好", "2026-12-27");
         assert!(!system_low.contains("记忆空间紧张"));
         assert!(user_low.contains("当前占用"));
 
@@ -250,7 +268,7 @@ mod tests {
         while lines.chars().count() < COMPACT_TRIGGER {
             lines.push_str("- 这是一条足够长的偏好记录用来把记忆空间顶到阈值\n");
         }
-        let (system_high, _) = build_extractor_messages(&lines, "用户：你好");
+        let (system_high, _) = build_extractor_messages(&lines, "用户：你好", "2026-12-27");
         assert!(system_high.contains("记忆空间紧张"));
         assert!(system_high.contains("replace"));
         assert!(system_high.contains("1870"));
@@ -331,7 +349,7 @@ mod tests {
     #[test]
     fn build_messages_numbers_items_and_reports_real_char_count() {
         let memory = "## 关于你\n- 我叫阿泽\n\n## 偏好与习惯\n- 喜欢简洁的回答\n";
-        let (_, user) = build_extractor_messages(memory, "用户：你好");
+        let (_, user) = build_extractor_messages(memory, "用户：你好", "2026-12-27");
         assert!(user.contains("1. 我叫阿泽"), "{user}");
         assert!(user.contains("(category: about)"), "{user}");
         assert!(user.contains("(category: preference)"), "{user}");
@@ -342,7 +360,8 @@ mod tests {
             "{user}"
         );
 
-        let (_, empty) = build_extractor_messages("## 关于你\n\n## 偏好与习惯\n", "用户：你好");
+        let (_, empty) =
+            build_extractor_messages("## 关于你\n\n## 偏好与习惯\n", "用户：你好", "2026-12-27");
         assert!(empty.contains("（当前记忆为空）"), "{empty}");
         assert!(
             empty.contains(&format!("当前占用 0 / {MEMORY_SOFT_LIMIT}")),

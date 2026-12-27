@@ -142,6 +142,13 @@ export interface MemoryRevision {
   after_markdown: string;
   undone: boolean;
   created_at: number;
+  /** 修订写到哪：memory = MEMORY.md，journal/lessons/ideas = 三页冷本子。 */
+  target: "memory" | "journal" | "lessons" | "ideas";
+}
+
+export interface AgentNoteItem {
+  date: string;
+  text: string;
 }
 
 export interface MemoryUpdatedPayload {
@@ -387,6 +394,13 @@ export const api = {
     invoke<MemoryRevision[]>("get_memory_revisions", { conversationId }),
   undoMemoryRevision: (revisionId: string) =>
     invoke<MemoryRevision>("undo_memory_revision", { revisionId }),
+  agentNotes: (agentId: string, kind: "journal" | "lessons" | "ideas") =>
+    invoke<AgentNoteItem[]>("get_agent_notes", { agentId, kind }),
+  saveAgentNotes: (
+    agentId: string,
+    kind: "journal" | "lessons" | "ideas",
+    items: AgentNoteItem[],
+  ) => invoke<AgentNoteItem[]>("save_agent_notes", { agentId, kind, items }),
   retryReply: (conversationId: string) =>
     invoke<SendAck>("retry_reply", { conversationId }),
   stopGeneration: (conversationId: string) =>
