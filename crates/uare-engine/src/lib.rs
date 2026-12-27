@@ -15,9 +15,9 @@ pub use budget::{
     resolve_window_anchor, WindowEntry, ACTIVE_IMAGE_USER_ROUNDS, WINDOW_LOW_WATER_RATIO,
 };
 pub use client::{
-    stream_chat, ChatMessage, ChatRequest, EngineEvent, ErrorAction, ErrorGraceful,
-    MessageAttachment, StreamError, StreamOutcome, ToolBridge, ToolCallRequest,
-    ToolExecutionResult, ToolExecutor,
+    parse_usage_json, stream_chat, ChatMessage, ChatRequest, EngineEvent, ErrorAction,
+    ErrorGraceful, MessageAttachment, StreamError, StreamOutcome, TokenUsage, ToolBridge,
+    ToolCallRequest, ToolExecutionResult, ToolExecutor,
 };
 pub use provider::{probe_provider, test_and_save_provider};
 pub use tools::{ApprovalDecision, ToolExecution, ToolSession};

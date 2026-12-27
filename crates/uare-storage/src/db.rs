@@ -100,6 +100,23 @@ pub struct FileAuditLog {
     pub created_at: i64,
 }
 
+/// 单个统计窗口的用量桶（今日 / 近 7 天 / 累计共用同一结构）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsageBucket {
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cached_tokens: i64,
+    pub request_count: i64,
+    pub estimated_count: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsageSummary {
+    pub today: UsageBucket,
+    pub last_7_days: UsageBucket,
+    pub total: UsageBucket,
+}
+
 #[derive(Clone)]
 pub struct ChatDb {
     inner: Arc<Mutex<Connection>>,
@@ -347,6 +364,18 @@ fn map_file_audit(row: &Row<'_>) -> rusqlite::Result<FileAuditLog> {
 }
 
 const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS usage_daily (
+    day TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    request_count INTEGER NOT NULL DEFAULT 0,
+    estimated_count INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (day, model)
+);
+
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL,
@@ -1409,6 +1438,89 @@ impl ChatDb {
         let found = rows.next().transpose()?;
         Ok(found)
     }
+
+    /// 原子累加一条用量记录；全零输入直接跳过，`cached_tokens` 钳位到 `0..=prompt_tokens`。
+    pub fn record_usage(
+        &self,
+        day: &str,
+        model: &str,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+        cached_tokens: i64,
+        request_count: i64,
+        estimated_count: i64,
+    ) -> Result<(), StorageError> {
+        if prompt_tokens <= 0
+            && completion_tokens <= 0
+            && request_count <= 0
+            && estimated_count <= 0
+        {
+            return Ok(());
+        }
+        let prompt = prompt_tokens.max(0);
+        let completion = completion_tokens.max(0);
+        let cached = cached_tokens.clamp(0, prompt);
+        // 强制不变量：request_count 恒 >= estimated_count（纯估算请求同样计入总请求数）。
+        let est = estimated_count.max(0);
+        let req = request_count.max(est);
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO usage_daily
+                (day, model, prompt_tokens, completion_tokens, cached_tokens, request_count, estimated_count, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(day, model) DO UPDATE SET
+                prompt_tokens = prompt_tokens + ?3,
+                completion_tokens = completion_tokens + ?4,
+                cached_tokens = cached_tokens + ?5,
+                request_count = request_count + ?6,
+                estimated_count = estimated_count + ?7,
+                updated_at = ?8",
+            params![day, model, prompt, completion, cached, req, est, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// 汇总三个窗口：`today`（`day = ?`）、`last_7_days`（`day >= ?`，含今日共 7 个自然日）与全表。
+    pub fn get_usage_summary(
+        &self,
+        today: &str,
+        seven_days_ago: &str,
+    ) -> Result<UsageSummary, StorageError> {
+        let conn = self.conn()?;
+        const USAGE_SUM_SELECT: &str =
+            "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), \
+             COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(request_count), 0), \
+             COALESCE(SUM(estimated_count), 0) FROM usage_daily";
+        let map = |row: &Row<'_>| -> rusqlite::Result<UsageBucket> {
+            Ok(UsageBucket {
+                prompt_tokens: row.get(0)?,
+                completion_tokens: row.get(1)?,
+                cached_tokens: row.get(2)?,
+                request_count: row.get(3)?,
+                estimated_count: row.get(4)?,
+            })
+        };
+        Ok(UsageSummary {
+            today: conn.query_row(
+                &format!("{USAGE_SUM_SELECT} WHERE day = ?1"),
+                params![today],
+                map,
+            )?,
+            last_7_days: conn.query_row(
+                &format!("{USAGE_SUM_SELECT} WHERE day >= ?1"),
+                params![seven_days_ago],
+                map,
+            )?,
+            total: conn.query_row(&format!("{USAGE_SUM_SELECT}"), [], map)?,
+        })
+    }
+
+    /// 清空全部本地用量记录（设置页「清零」按钮）。
+    pub fn clear_usage(&self) -> Result<(), StorageError> {
+        let conn = self.conn()?;
+        conn.execute("DELETE FROM usage_daily", [])?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1885,6 +1997,56 @@ mod tests {
             .find_recent_other_agent_edit(path, "default", 86400)
             .unwrap()
             .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usage_daily_upserts_accumulate_and_window_summaries_work() {
+        let dir = temp_dir("usage");
+        let db = ChatDb::open(&dir).unwrap();
+        // 空表返回全 0。
+        let empty = db.get_usage_summary("2026-01-02", "2025-12-27").unwrap();
+        assert_eq!(empty, UsageSummary::default());
+
+        db.record_usage("2026-01-01", "m1", 100, 50, 20, 1, 0)
+            .unwrap();
+        // 同日同模型 UPSERT 累加。
+        db.record_usage("2026-01-01", "m1", 30, 10, 5, 1, 0)
+            .unwrap();
+        db.record_usage("2026-01-02", "m2", 200, 80, 0, 2, 1)
+            .unwrap();
+        // 窗口外的旧日期不计入 last_7_days。
+        db.record_usage("2025-12-20", "m3", 10, 2, 0, 1, 0).unwrap();
+        // cached_tokens 钳位到 prompt_tokens。
+        db.record_usage("2026-01-02", "m2", 40, 5, 999, 0, 0)
+            .unwrap();
+        // 全零输入是 no-op。
+        db.record_usage("2026-01-03", "m1", 0, 0, 0, 0, 0).unwrap();
+
+        let summary = db.get_usage_summary("2026-01-02", "2025-12-27").unwrap();
+        assert_eq!(summary.today.prompt_tokens, 240);
+        assert_eq!(summary.today.completion_tokens, 85);
+        assert_eq!(summary.today.cached_tokens, 40);
+        assert_eq!(summary.today.request_count, 2);
+        assert_eq!(summary.today.estimated_count, 1);
+        assert_eq!(summary.last_7_days.prompt_tokens, 370);
+        assert_eq!(summary.last_7_days.cached_tokens, 65);
+        assert_eq!(summary.last_7_days.request_count, 4);
+        assert_eq!(summary.total.prompt_tokens, 380);
+        assert_eq!(summary.total.completion_tokens, 147);
+        assert_eq!(summary.total.request_count, 5);
+        assert_eq!(summary.total.estimated_count, 1);
+
+        // 纯估算记录：估算请求也计入 request_count，且恒 >= estimated_count。
+        db.record_usage("2026-01-02", "m2", 0, 0, 0, 0, 1).unwrap();
+        let est_summary = db.get_usage_summary("2026-01-02", "2025-12-27").unwrap();
+        assert_eq!(est_summary.today.request_count, 3);
+        assert_eq!(est_summary.today.estimated_count, 2);
+        assert!(est_summary.today.request_count >= est_summary.today.estimated_count);
+
+        db.clear_usage().unwrap();
+        let cleared = db.get_usage_summary("2026-01-02", "2025-12-27").unwrap();
+        assert_eq!(cleared, UsageSummary::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

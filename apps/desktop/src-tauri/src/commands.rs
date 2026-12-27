@@ -21,7 +21,9 @@ use uare_storage::agents::{
     update_agent_greeting, update_agent_name as storage_update_agent_name, DEFAULT_AGENT_NAME,
 };
 use uare_storage::attachments::{self, StagedAttachment, StagedBlob};
-use uare_storage::db::{ChatDb, Conversation, MemoryRevision, Message, MessageToolCall};
+use uare_storage::db::{
+    ChatDb, Conversation, MemoryRevision, Message, MessageToolCall, UsageSummary,
+};
 use uare_storage::memory::{self, MemoryDoc, MEMORY_SOFT_LIMIT};
 use uare_storage::policy::{
     load_policy, reset_agent_policy_defaults as storage_reset_policy_defaults, set_enabled_skills,
@@ -422,6 +424,25 @@ fn resolve_setup_completed(
         cfg.active.setup_completed = true;
     });
     true
+}
+
+#[tauri::command]
+pub fn get_usage_summary(state: State<'_, crate::AppState>) -> Result<UsageSummary, String> {
+    let (today, seven_days_ago) = runner::local_usage_dates();
+    state
+        .db
+        .get_usage_summary(&today, &seven_days_ago)
+        .map_err(msg)
+}
+
+#[tauri::command]
+pub fn clear_usage_summary(state: State<'_, crate::AppState>) -> Result<UsageSummary, String> {
+    state.db.clear_usage().map_err(msg)?;
+    let (today, seven_days_ago) = runner::local_usage_dates();
+    state
+        .db
+        .get_usage_summary(&today, &seven_days_ago)
+        .map_err(msg)
 }
 
 #[tauri::command]

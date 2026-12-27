@@ -161,6 +161,20 @@ export interface MemoryState {
   auto_remember: boolean;
 }
 
+export interface UsageBucket {
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  request_count: number;
+  estimated_count: number;
+}
+
+export interface UsageSummary {
+  today: UsageBucket;
+  last_7_days: UsageBucket;
+  total: UsageBucket;
+}
+
 export interface Message {
   id: number;
   conversation_id: string;
@@ -398,6 +412,8 @@ export const api = {
   setAgentSkills: (agentId: string, enabledSkills: string[]) =>
     invoke<AgentPolicyView>("set_agent_skills", { agentId, enabledSkills }),
   openSkillsDir: () => invoke<string>("open_skills_dir"),
+  usageSummary: () => invoke<UsageSummary>("get_usage_summary"),
+  clearUsageSummary: () => invoke<UsageSummary>("clear_usage_summary"),
   getUpdateStatus: () => invoke<UpdateStatus>("get_update_status"),
   checkForUpdate: () => invoke<UpdateStatus>("check_for_update"),
   installReadyUpdate: () => invoke<void>("install_ready_update"),

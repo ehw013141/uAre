@@ -130,13 +130,13 @@ fn extraction_body(
     body
 }
 
-pub async fn extract_ops(
+pub async fn extract_ops_with_usage(
     base_url: &str,
     model: &str,
     api_key: &str,
     memory_markdown: &str,
     dialogue: &str,
-) -> Option<Vec<MemoryOp>> {
+) -> Option<(Vec<MemoryOp>, crate::client::TokenUsage)> {
     let (system, user) = build_extractor_messages(memory_markdown, dialogue);
     let url = chat_completions_url(base_url);
     let client = crate::shared_llm_client();
@@ -173,7 +173,36 @@ pub async fn extract_ops(
     let response = success?;
     let value: serde_json::Value = response.json().await.ok()?;
     let content = value["choices"][0]["message"]["content"].as_str()?;
-    Some(parse_ops(content))
+    let mut usage = crate::client::TokenUsage::default();
+    match crate::client::parse_usage_json(&value) {
+        Some((prompt, completion, cached)) => {
+            usage.requests = 1;
+            usage.prompt_tokens = prompt;
+            usage.completion_tokens = completion;
+            usage.cached_tokens = cached;
+        }
+        None => {
+            // 上游未返回 usage：按字数估算兜底记账（requests 口径 = 精确 + 估算）。
+            usage.requests = 1;
+            usage.estimated_requests = 1;
+            usage.prompt_tokens =
+                (crate::estimate_text_tokens(&system) + crate::estimate_text_tokens(&user)) as i64;
+            usage.completion_tokens = crate::estimate_text_tokens(content) as i64;
+        }
+    }
+    Some((parse_ops(content), usage))
+}
+
+pub async fn extract_ops(
+    base_url: &str,
+    model: &str,
+    api_key: &str,
+    memory_markdown: &str,
+    dialogue: &str,
+) -> Option<Vec<MemoryOp>> {
+    extract_ops_with_usage(base_url, model, api_key, memory_markdown, dialogue)
+        .await
+        .map(|(ops, _)| ops)
 }
 
 #[cfg(test)]
@@ -404,5 +433,70 @@ mod tests {
         server.join().unwrap();
         assert!(first.contains("\"reasoning_effort\":\"none\""), "{first}");
         assert!(!second.contains("reasoning_effort"), "{second}");
+    }
+
+    #[tokio::test]
+    async fn extract_ops_with_usage_records_exact_usage_and_estimate_fallback() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        fn serve_once(payload: String) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_http_body(&mut stream);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            });
+            format!("http://{addr}")
+        }
+
+        // (a) 上游带 usage：按精确值记账。
+        let payload = serde_json::json!({
+            "choices": [{"message": {"content": r#"{"ops":[]}"#}}],
+            "usage": {"prompt_tokens": 210, "completion_tokens": 18,
+                      "prompt_cache_hit_tokens": 90}
+        })
+        .to_string();
+        let url = serve_once(payload);
+        let (_, usage) = extract_ops_with_usage(
+            &url,
+            "deepseek-flash",
+            "test-key",
+            "## 关于你\n- 我叫阿泽\n",
+            "用户：你好",
+        )
+        .await
+        .unwrap();
+        assert_eq!(usage.requests, 1);
+        assert_eq!(usage.prompt_tokens, 210);
+        assert_eq!(usage.completion_tokens, 18);
+        assert_eq!(usage.cached_tokens, 90);
+
+        // (b) 上游缺 usage：按字数估算兜底。
+        let payload = serde_json::json!({
+            "choices": [{"message": {"content": r#"{"ops":[{"op":"add","text":"一句话"}]}"#}}]
+        })
+        .to_string();
+        let url = serve_once(payload);
+        let (ops, usage) = extract_ops_with_usage(
+            &url,
+            "deepseek-flash",
+            "test-key",
+            "## 关于你\n- 我叫阿泽\n",
+            "用户：你好",
+        )
+        .await
+        .unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(usage.requests, 1);
+        assert_eq!(usage.estimated_requests, 1);
+        assert!(usage.prompt_tokens > 0);
+        assert!(usage.completion_tokens > 0);
     }
 }

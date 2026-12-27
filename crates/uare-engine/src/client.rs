@@ -13,8 +13,8 @@ use uare_storage::{EngineConfig, ReasoningEffort};
 
 use crate::breaker::CircuitBreaker;
 use crate::budget::{
-    estimate_request_tokens, fold_old_tool_outputs, history_len_in_window, window_messages,
-    KEEP_RECENT_TOOL_RESULTS,
+    estimate_request_tokens, estimate_text_tokens, fold_old_tool_outputs, history_len_in_window,
+    window_messages, KEEP_RECENT_TOOL_RESULTS,
 };
 use crate::sanitizer::{StreamPiece, StreamSanitizer};
 use crate::shared_llm_client;
@@ -157,6 +157,49 @@ pub struct StreamOutcome {
     pub content: String,
     pub saw_thinking: bool,
     pub cancelled: bool,
+    pub usage: TokenUsage,
+}
+
+/// 一次流式会话累计的用量：精确值来自上游 `usage` 字段，缺失时按字数估算兜底。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cached_tokens: i64,
+    pub requests: i64,
+    pub estimated_requests: i64,
+}
+
+/// 从任意 OpenAI 兼容响应（流式末包或非流式 JSON）解析 `(prompt, completion, cached)`。
+/// 仅当 `prompt > 0 || completion > 0` 时返回 `Some`；`cached` 钳位到 `0..=prompt`。
+pub fn parse_usage_json(value: &Value) -> Option<(i64, i64, i64)> {
+    let usage = value.get("usage")?;
+    let prompt = usage
+        .get("prompt_tokens")
+        .and_then(Value::as_i64)
+        .or_else(|| usage.get("input_tokens").and_then(Value::as_i64))
+        .unwrap_or(0)
+        .max(0);
+    let completion = usage
+        .get("completion_tokens")
+        .and_then(Value::as_i64)
+        .or_else(|| usage.get("output_tokens").and_then(Value::as_i64))
+        .unwrap_or(0)
+        .max(0);
+    if prompt <= 0 && completion <= 0 {
+        return None;
+    }
+    const CACHED_PATHS: [&str; 3] = [
+        "/usage/prompt_tokens_details/cached_tokens",
+        "/usage/prompt_cache_hit_tokens",
+        "/usage/cache_read_input_tokens",
+    ];
+    let cached = CACHED_PATHS
+        .iter()
+        .find_map(|path| value.pointer(path).and_then(Value::as_i64))
+        .unwrap_or(0)
+        .clamp(0, prompt);
+    Some((prompt, completion, cached))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,6 +325,7 @@ fn build_body(
     effort: Option<&str>,
     tools: bool,
     extra: &[Value],
+    include_usage: bool,
 ) -> Value {
     let mut messages = build_messages(messages);
     messages.extend(extra.iter().cloned());
@@ -295,6 +339,9 @@ fn build_body(
     }
     if tools && req.tools.is_some() {
         body["tools"] = json!(tool_definitions());
+    }
+    if include_usage {
+        body["stream_options"] = json!({"include_usage": true});
     }
     body
 }
@@ -429,6 +476,7 @@ struct StreamState {
     failure: Option<ErrorGraceful>,
     tool_calls: Vec<PartialToolCall>,
     finish_reason: Option<String>,
+    usage: Option<(i64, i64, i64)>,
 }
 
 impl StreamState {
@@ -441,6 +489,7 @@ impl StreamState {
             failure: None,
             tool_calls: Vec::new(),
             finish_reason: None,
+            usage: None,
         }
     }
 
@@ -486,6 +535,10 @@ impl StreamState {
                 code: None,
             });
             return true;
+        }
+        // OpenAI 流式末包为 `"choices": []` 且只带 `usage`，必须先于 delta 检查解析。
+        if let Some((prompt, completion, cached)) = parse_usage_json(&value) {
+            self.usage = Some((prompt, completion, cached));
         }
         if let Some(reason) = value
             .pointer("/choices/0/finish_reason")
@@ -543,6 +596,7 @@ where
     let effort = effort_param(req.reasoning_effort);
     let mut effort_active = effort;
     let mut tools_active = req.tools.is_some();
+    let mut include_usage = true;
     let mut extra: Vec<Value> = Vec::new();
     let max_steps = req.engine.max_tool_steps.max(1);
     let mut breaker = CircuitBreaker::new(req.engine.circuit_breaker_limit);
@@ -550,12 +604,15 @@ where
     let mut steps = 0usize;
     let mut full_content = String::new();
     let mut saw_thinking = false;
+    let mut total_usage = TokenUsage::default();
 
-    let cancelled_outcome = |content: String, saw_thinking: bool| StreamOutcome {
-        content,
-        saw_thinking,
-        cancelled: true,
-    };
+    let cancelled_outcome =
+        |content: String, saw_thinking: bool, usage: TokenUsage| StreamOutcome {
+            content,
+            saw_thinking,
+            cancelled: true,
+            usage,
+        };
 
     loop {
         let windowed = window_messages(
@@ -572,11 +629,18 @@ where
         } else {
             extra.clone()
         };
-        let body = build_body(&req, &windowed, effort_active, tools_active, &turn_extra);
+        let body = build_body(
+            &req,
+            &windowed,
+            effort_active,
+            tools_active,
+            &turn_extra,
+            include_usage,
+        );
         let mut has_image_url = body_has_image_url(&body);
         let mut response = match send_once(client, &url, &req.api_key, &body, &req.cancel).await? {
             Some(response) => response,
-            None => return Ok(cancelled_outcome(full_content, saw_thinking)),
+            None => return Ok(cancelled_outcome(full_content, saw_thinking, total_usage)),
         };
         let mut retried_without_effort = false;
         let mut retried_half_history = false;
@@ -593,14 +657,47 @@ where
                 if has_image_url && vision_rejection(&body_text) {
                     return Err(StreamError::from(ErrorGraceful::vision_unsupported()));
                 }
-                if tools_active && tools_rejection(&body_text) {
-                    tools_active = false;
-                    let retry_body = build_body(&req, &windowed, effort_active, false, &turn_extra);
+                // 上游不认 stream_options / include_usage 时立即摘掉重试，后续工具步也不再携带。
+                if include_usage
+                    && (body_text.to_ascii_lowercase().contains("stream_options")
+                        || body_text.to_ascii_lowercase().contains("include_usage"))
+                {
+                    include_usage = false;
+                    let retry_body = build_body(
+                        &req,
+                        &windowed,
+                        effort_active,
+                        tools_active,
+                        &turn_extra,
+                        false,
+                    );
                     response = match send_once(client, &url, &req.api_key, &retry_body, &req.cancel)
                         .await?
                     {
                         Some(response) => response,
-                        None => return Ok(cancelled_outcome(full_content, saw_thinking)),
+                        None => {
+                            return Ok(cancelled_outcome(full_content, saw_thinking, total_usage))
+                        }
+                    };
+                    continue;
+                }
+                if tools_active && tools_rejection(&body_text) {
+                    tools_active = false;
+                    let retry_body = build_body(
+                        &req,
+                        &windowed,
+                        effort_active,
+                        false,
+                        &turn_extra,
+                        include_usage,
+                    );
+                    response = match send_once(client, &url, &req.api_key, &retry_body, &req.cancel)
+                        .await?
+                    {
+                        Some(response) => response,
+                        None => {
+                            return Ok(cancelled_outcome(full_content, saw_thinking, total_usage))
+                        }
                     };
                     continue;
                 }
@@ -628,13 +725,16 @@ where
                         effort_active,
                         tools_active,
                         &retry_extra,
+                        include_usage,
                     );
                     has_image_url = body_has_image_url(&retry_body);
                     response = match send_once(client, &url, &req.api_key, &retry_body, &req.cancel)
                         .await?
                     {
                         Some(response) => response,
-                        None => return Ok(cancelled_outcome(full_content, saw_thinking)),
+                        None => {
+                            return Ok(cancelled_outcome(full_content, saw_thinking, total_usage))
+                        }
                     };
                     continue;
                 }
@@ -657,6 +757,7 @@ where
                             effort_active,
                             tools_active,
                             &turn_extra,
+                            include_usage,
                         );
                         has_image_url = body_has_image_url(&retry_body);
                         response =
@@ -664,7 +765,13 @@ where
                                 .await?
                             {
                                 Some(response) => response,
-                                None => return Ok(cancelled_outcome(full_content, saw_thinking)),
+                                None => {
+                                    return Ok(cancelled_outcome(
+                                        full_content,
+                                        saw_thinking,
+                                        total_usage,
+                                    ))
+                                }
                             };
                         continue;
                     }
@@ -672,17 +779,47 @@ where
                 if !retried_without_effort && effort_active.is_some() {
                     retried_without_effort = true;
                     effort_active = None;
-                    let retry_body = build_body(&req, &windowed, None, tools_active, &turn_extra);
+                    let retry_body = build_body(
+                        &req,
+                        &windowed,
+                        None,
+                        tools_active,
+                        &turn_extra,
+                        include_usage,
+                    );
                     response = match send_once(client, &url, &req.api_key, &retry_body, &req.cancel)
                         .await?
                     {
                         Some(response) => response,
-                        None => return Ok(cancelled_outcome(full_content, saw_thinking)),
+                        None => {
+                            return Ok(cancelled_outcome(full_content, saw_thinking, total_usage))
+                        }
                     };
                     continue;
                 }
                 if has_image_url && retried_without_effort {
                     return Err(StreamError::from(ErrorGraceful::vision_unsupported()));
+                }
+                // 终态兜底前：不涉及图片拒绝且仍携带 stream_options 时，静默摘掉再试一次。
+                if !has_image_url && include_usage {
+                    include_usage = false;
+                    let retry_body = build_body(
+                        &req,
+                        &windowed,
+                        effort_active,
+                        tools_active,
+                        &turn_extra,
+                        false,
+                    );
+                    response = match send_once(client, &url, &req.api_key, &retry_body, &req.cancel)
+                        .await?
+                    {
+                        Some(response) => response,
+                        None => {
+                            return Ok(cancelled_outcome(full_content, saw_thinking, total_usage))
+                        }
+                    };
+                    continue;
                 }
                 return Err(StreamError::from(status_error(status)));
             }
@@ -743,11 +880,32 @@ where
             });
         }
 
+        // 每完成一次流式请求就记账一次（含多步工具循环的每一步与中途取消）：
+        // 上游给了 `usage` 就按精确值累加，否则按字数估算并记一笔估算请求。
+        if let Some((prompt, completion, cached)) = state.usage.take() {
+            total_usage.requests += 1;
+            total_usage.prompt_tokens += prompt;
+            total_usage.completion_tokens += completion;
+            total_usage.cached_tokens += cached;
+        } else {
+            // `requests` 口径 = 精确 + 估算，估算兜底同样计入总请求数。
+            total_usage.requests += 1;
+            total_usage.estimated_requests += 1;
+            let output_estimated = estimate_text_tokens(&state.clean) as i64
+                + state
+                    .tool_calls
+                    .iter()
+                    .map(|call| estimate_text_tokens(&call.arguments) as i64)
+                    .sum::<i64>();
+            total_usage.prompt_tokens += estimate_request_tokens(&windowed, &turn_extra) as i64;
+            total_usage.completion_tokens += output_estimated;
+        }
+
         if cancelled {
             state.sanitizer.abort();
             full_content.push_str(&state.clean);
             saw_thinking = saw_thinking || state.thinking_emitted;
-            return Ok(cancelled_outcome(full_content, saw_thinking));
+            return Ok(cancelled_outcome(full_content, saw_thinking, total_usage));
         }
 
         let pieces = state.sanitizer.finish();
@@ -776,6 +934,7 @@ where
                 content: full_content,
                 saw_thinking,
                 cancelled: false,
+                usage: total_usage,
             });
         };
         if calls.is_empty() {
@@ -783,6 +942,7 @@ where
                 content: full_content,
                 saw_thinking,
                 cancelled: false,
+                usage: total_usage,
             });
         }
 
@@ -846,7 +1006,7 @@ where
                 let futures = wave.iter().map(|call| bridge.0.execute(call.clone()));
                 let results = tokio::select! {
                     _ = req.cancel.cancelled() => {
-                        return Ok(cancelled_outcome(full_content, saw_thinking));
+                        return Ok(cancelled_outcome(full_content, saw_thinking, total_usage));
                     }
                     results = futures_util::future::join_all(futures) => results,
                 };
@@ -866,7 +1026,7 @@ where
             let future = bridge.0.execute(call.clone());
             let result = tokio::select! {
                 _ = req.cancel.cancelled() => {
-                    return Ok(cancelled_outcome(full_content, saw_thinking));
+                    return Ok(cancelled_outcome(full_content, saw_thinking, total_usage));
                 }
                 result = future => result,
             };
@@ -883,7 +1043,7 @@ where
             tools_active = false;
         }
         if req.cancel.is_cancelled() {
-            return Ok(cancelled_outcome(full_content, saw_thinking));
+            return Ok(cancelled_outcome(full_content, saw_thinking, total_usage));
         }
     }
 }
@@ -1174,7 +1334,7 @@ mod tests {
             image_message("b.png", "第三张"),
             image_message("c.png", "第四张"),
         ];
-        let body = build_body(&req, &req.messages, None, false, &[]);
+        let body = build_body(&req, &req.messages, None, false, &[], true);
         let messages = body["messages"].as_array().unwrap();
         assert!(messages[0]["content"]
             .as_str()
@@ -1198,7 +1358,7 @@ mod tests {
             extracted_text: Some("正文内容".to_string()),
             image_base64: None,
         }];
-        let body = build_body(&req, &req.messages, None, false, &[]);
+        let body = build_body(&req, &req.messages, None, false, &[], true);
         let content = body["messages"][0]["content"].as_str().unwrap();
         assert!(content.contains("你好"));
         assert!(content.contains("[附件：notes.md]\n正文内容"));
@@ -1821,5 +1981,165 @@ mod tests {
         let bodies = seen.lock().unwrap().clone();
         assert_eq!(bodies.len(), 5);
         assert!(!bodies[4].contains("下一步请用户拍板的选项"));
+    }
+
+    #[test]
+    fn parse_usage_json_supports_openai_deepseek_and_gateway_shapes() {
+        let openai = json!({
+            "choices": [],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 34,
+                      "prompt_tokens_details": {"cached_tokens": 80}}
+        });
+        assert_eq!(parse_usage_json(&openai), Some((120, 34, 80)));
+
+        let deepseek = json!({
+            "usage": {"prompt_tokens": 200, "completion_tokens": 40, "prompt_cache_hit_tokens": 150}
+        });
+        assert_eq!(parse_usage_json(&deepseek), Some((200, 40, 150)));
+
+        let gateway = json!({
+            "usage": {"input_tokens": 90, "output_tokens": 12, "cache_read_input_tokens": 60}
+        });
+        assert_eq!(parse_usage_json(&gateway), Some((90, 12, 60)));
+
+        // cached 超过 prompt 时钳位。
+        let clamped = json!({
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "prompt_cache_hit_tokens": 99}
+        });
+        assert_eq!(parse_usage_json(&clamped), Some((10, 2, 10)));
+
+        // 无 usage 或全 0 时返回 None。
+        assert_eq!(parse_usage_json(&json!({"choices": []})), None);
+        assert_eq!(
+            parse_usage_json(&json!({"usage": {"prompt_tokens": 0, "completion_tokens": 0}})),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn records_exact_usage_from_final_chunk_with_empty_choices() {
+        let (url, seen) = spawn_mock(|_, _| {
+            sse_ok(&[
+                "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":34,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\n",
+                "data: [DONE]\n\n",
+            ])
+        })
+        .await;
+        let outcome = stream_chat(request(&url, ReasoningEffort::None), &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(outcome.content, "你好");
+        assert_eq!(outcome.usage.prompt_tokens, 120);
+        assert_eq!(outcome.usage.completion_tokens, 34);
+        assert_eq!(outcome.usage.cached_tokens, 80);
+        assert_eq!(outcome.usage.requests, 1);
+        assert_eq!(outcome.usage.estimated_requests, 0);
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].contains("\"stream_options\""));
+    }
+
+    #[tokio::test]
+    async fn records_deepseek_cache_hit_tokens_from_final_chunk() {
+        let (url, _) = spawn_mock(|_, _| {
+            sse_ok(&[
+                "data: {\"choices\":[{\"delta\":{\"content\":\"收到\"}}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":50,\"prompt_cache_hit_tokens\":240}}\n\n",
+                "data: [DONE]\n\n",
+            ])
+        })
+        .await;
+        let outcome = stream_chat(request(&url, ReasoningEffort::None), &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(outcome.usage.prompt_tokens, 300);
+        assert_eq!(outcome.usage.completion_tokens, 50);
+        assert_eq!(outcome.usage.cached_tokens, 240);
+        assert_eq!(outcome.usage.requests, 1);
+    }
+
+    #[tokio::test]
+    async fn retries_without_stream_options_on_400_and_falls_back_to_estimates() {
+        let (url, seen) = spawn_mock(|_, body| {
+            if body.contains("stream_options") {
+                plain(
+                    400,
+                    "{\"error\":{\"message\":\"unknown field stream_options include_usage\"}}",
+                )
+            } else {
+                sse_ok(&[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"降级记账\"}}]}\n\n",
+                    "data: [DONE]\n\n",
+                ])
+            }
+        })
+        .await;
+        let outcome = stream_chat(request(&url, ReasoningEffort::None), &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(outcome.content, "降级记账");
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].contains("\"stream_options\""));
+        assert!(!bodies[1].contains("stream_options"));
+        assert_eq!(outcome.usage.requests, 1);
+        assert_eq!(outcome.usage.estimated_requests, 1);
+        assert!(outcome.usage.prompt_tokens > 0);
+        assert!(outcome.usage.completion_tokens > 0);
+    }
+
+    #[tokio::test]
+    async fn accumulates_exact_usage_across_tool_loop_steps() {
+        let (url, seen) = spawn_mock(move |idx, _| {
+            if idx == 0 {
+                let chunks = [
+                    format!(
+                        "data: {}\n\n",
+                        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_u","type":"function","function":{"name":"read_file","arguments":""}}]}}]})
+                    ),
+                    format!(
+                        "data: {}\n\n",
+                        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a.md\"}"}}]}}]})
+                    ),
+                    format!(
+                        "data: {}\n\n",
+                        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})
+                    ),
+                    format!(
+                        "data: {}\n\n",
+                        json!({"choices":[],"usage":{"prompt_tokens":500,"completion_tokens":20}})
+                    ),
+                    "data: [DONE]\n\n".to_string(),
+                ];
+                let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+                sse_ok(&refs)
+            } else {
+                let chunks = [
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"读完了\"}}]}\n\n".to_string(),
+                    format!(
+                        "data: {}\n\n",
+                        json!({"choices":[],"usage":{"prompt_tokens":320,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":100}}})
+                    ),
+                    "data: [DONE]\n\n".to_string(),
+                ];
+                let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+                sse_ok(&refs)
+            }
+        })
+        .await;
+        let (executor, calls) = RecordingExecutor::new();
+        let outcome = stream_chat(request_with_tools(&url, executor), &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(outcome.content, "读完了");
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(outcome.usage.requests, 2);
+        assert_eq!(outcome.usage.prompt_tokens, 820);
+        assert_eq!(outcome.usage.completion_tokens, 29);
+        assert_eq!(outcome.usage.cached_tokens, 100);
+        assert_eq!(outcome.usage.estimated_requests, 0);
+        let bodies = seen.lock().unwrap().clone();
+        assert!(bodies.iter().all(|b| b.contains("stream_options")));
     }
 }

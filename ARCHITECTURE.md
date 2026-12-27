@@ -56,7 +56,7 @@ crates/uare-storage      纯同步本地存储层（无网络与异步运行时�
   agents.rs              伙伴资料卡（含可选 `avatar` 文件名与读取时填充的 `avatar_version`）、官方模板列举、按需实例化、切换、已有本地伙伴兼容列举、头像 256×256 中心裁切落盘/清除与改名
   soul_templates.rs      初始人设模板清单（引导学习型 / 空白自定义）读取与套用写入
   vault.rs               Windows Credential Manager 封装
-  db.rs                  SQLite（WAL）多会话、消息、附件索引、记忆修订、工具调用记录、文件修改台账、未读计数与 FTS5 检索
+  db.rs                  SQLite（WAL）多会话、消息、附件索引、记忆修订、工具调用记录、文件修改台账、未读计数、用量日聚合（usage_daily）与 FTS5 检索
   policy.rs              伙伴 policy.toml 权限策略读写、缺省兜底、总是允许持久化与恢复默认、核心数据自保路径判定
   skills.rs              {data_dir}/skills/<name>/SKILL.md 扫描、frontmatter 解析与按名读取（防路径穿越）
   workspace.rs           伙伴专属工作区初始化、防重名 slug 与路径规范化/越界校验
@@ -87,7 +87,7 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 ├── skills/       本地技能目录（预留）
 ├── workspaces/   伙伴专属工作区（{agent_id}/，静默创建；workspace 权限仅限此处）
 └── data/
-    ├── chat.db       对话、消息、附件索引与记忆修订（SQLite WAL）
+    ├── chat.db       对话、消息、附件索引、记忆修订与用量日聚合 usage_daily（SQLite WAL）
     └── attachments/  附件文件
         ├── blobs/              新版去重存储：{sha256}.{ext}（内容寻址，删会话按引用计数清理）
         └── {conversation_id}/  旧版历史附件（只读兼容，仍可读取、分叉拷贝与随会话删除）
@@ -135,6 +135,8 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - 每次改动以真实命令输出为准：`cargo fmt --check`、`cargo check`、`cargo test`、前端 `typecheck` / `build`、Tauri 本地验证。
 
 ## 10. 决策记录
+
+- TASK-UARE-USAGE-TRACKING：`chat.db` 增量新增 `usage_daily` 表（`PRIMARY KEY (day, model)`，向后兼容建表，不改既有表结构、零新依赖）；`uare-storage::db` 新增 `record_usage`（全零输入 no-op、`cached_tokens` 钳位、UPSERT 原子累加）、`get_usage_summary`（今日 / 近 7 天 / 累计三窗口）与 `clear_usage`；`client.rs` 新增 `TokenUsage` 与 `parse_usage_json`（兼容 OpenAI `cached_tokens`、DeepSeek `prompt_cache_hit_tokens` 与兼容网关 `cache_read_input_tokens`，钳位到 prompt），流式末包 `"choices": []` 携带的 `usage` 必须先于 delta 检查解析；`build_body` 增加 `include_usage`，上游 400/422 提及 `stream_options` 时立即摘掉重试、终态兜底前含图路径之外静默降级一次（保持既有 2 次请求断言），拿不到精确 usage 时按字数估算记 `estimated_requests`；`memory_extractor` 新增 `extract_ops_with_usage`（缺 usage 时按 system+user 与输出字数估算），`run_turn` 与记忆抽取静默入账（记账失败不影响主对话）；日期窗口由引擎 `runner::local_usage_dates`（chrono）统一提供，桌面壳零新依赖；新增 IPC `get_usage_summary` / `clear_usage_summary` 与「模型」页签「用量参考」卡片（今日/近 7 天/累计、缓存命中提示、估算兜底提示、内联二次确认清零）；不在聊天窗显示 Token 数字，不做费用换算与图表。
 
 - Phase P2-D（TASK-UARE-UPDATER-TRAY）：更新只用官方 `tauri-plugin-updater`（唯一新增 Rust 依赖，零前端新依赖、不引入 `tauri-plugin-process`），`plugins.updater` 写入已核验公钥、`windows.installMode = "passive"` 与 GitHub Release 官方源 `releases/latest/download/latest.json`；`bundle.createUpdaterArtifacts` 在 `tauri.conf.json` 保持 `false`，CI 追加 `--config src-tauri/tauri.release.conf.json` 才开启签名产物并透传 `TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)`，本地构建无需私钥；`UpdateManager` 托管 `UpdateStatus`（`kind` 标签序列化），`Checking`/`Downloading` 期间重复触发直接返回当前状态，已下载包仅存进程内存；`install_ready_update` 先 `cancel_all` + `deny_all` 再 `install` 并 `restart`；`open_release_page` 白名单仅放行 `https://github.com/ehw013141/uAre/releases` 前缀；`AppPaths::resolve().is_portable` 为真时只进 `PortableAvailable`，绝不下载安装器；静默检查失败保持 `Idle`，手动失败映射大白话；托盘三态图标 `OnceLock` 预缓存（原图 / 红点图 / 全透明帧），闪动器全局单例 `CancellationToken` 550ms 切换，幂等启动，`show_main_window`、主窗 `Focused(true)`、未读归零、关闭闪烁提醒、退出应用 5 处停闪并恢复静态图标；`emit_completion_notice` 改为按 `UiPresenceState::background_alert` 分流（可见但失焦闪任务栏，藏托盘闪托盘图标）；未改版本号（仍 0.1.2）、未改 DB Schema、未改 `capabilities/default.json`、未触碰任何私钥文件。
 

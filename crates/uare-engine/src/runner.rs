@@ -21,7 +21,7 @@ use uare_storage::policy::load_policy;
 use uare_storage::workspace::ensure_workspace;
 use uare_storage::{update_config, NotificationsConfig, StorageError};
 
-use crate::memory_extractor::{extract_ops, should_extract};
+use crate::memory_extractor::{extract_ops_with_usage, should_extract};
 use crate::prompt::{build_system_prompt, completes_onboarding};
 use crate::tools::{PathLocks, ToolExecution, ToolSession};
 use crate::{
@@ -33,6 +33,17 @@ use crate::{
 
 /// 从 `Thinking` 切入 `DeepThinking` 的等待时长。
 const DEEP_THINKING_DELAY: Duration = Duration::from_secs(10);
+
+/// 本地自然日窗口：返回 `(today, today - 6 days)`（`%Y-%m-%d`），
+/// 供 runner 与桌面壳共用，避免桌面壳为算日期引入 chrono 依赖。
+pub fn local_usage_dates() -> (String, String) {
+    let today = chrono::Local::now().date_naive();
+    let seven_days_ago = today - chrono::Duration::days(6);
+    (
+        today.format("%Y-%m-%d").to_string(),
+        seven_days_ago.format("%Y-%m-%d").to_string(),
+    )
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -641,6 +652,7 @@ impl TurnOutcome {
 }
 
 pub async fn run_turn(db: &ChatDb, prepared: PreparedTurn, hooks: &dyn RunnerHooks) -> TurnOutcome {
+    let model = prepared.request.model.clone();
     let PreparedTurn {
         conversation_id,
         request,
@@ -678,6 +690,22 @@ pub async fn run_turn(db: &ChatDb, prepared: PreparedTurn, hooks: &dyn RunnerHoo
             }
         }
     };
+
+    // 静默记账：无论正常完成还是取消，只要本轮有请求就写入当日用量；失败不影响主对话。
+    if let Ok(outcome) = &result {
+        if outcome.usage.requests > 0 || outcome.usage.estimated_requests > 0 {
+            let (today, _) = local_usage_dates();
+            let _ = db.record_usage(
+                &today,
+                &model,
+                outcome.usage.prompt_tokens,
+                outcome.usage.completion_tokens,
+                outcome.usage.cached_tokens,
+                outcome.usage.requests,
+                outcome.usage.estimated_requests,
+            );
+        }
+    }
 
     let increment_unread = match hooks.before_persist() {
         PersistDecision::Discard => return TurnOutcome::discarded(),
@@ -829,7 +857,7 @@ pub async fn run_memory_extraction(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let ops = extract_ops(
+    let (ops, usage) = extract_ops_with_usage(
         &cfg.provider.base_url,
         &cfg.provider.model,
         api_key,
@@ -837,6 +865,19 @@ pub async fn run_memory_extraction(
         &dialogue,
     )
     .await?;
+    // 记忆抽取同样静默入账；失败不影响主流程。
+    if usage.requests > 0 || usage.estimated_requests > 0 {
+        let (today, _) = local_usage_dates();
+        let _ = db.record_usage(
+            &today,
+            &cfg.provider.model,
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.cached_tokens,
+            usage.requests,
+            usage.estimated_requests,
+        );
+    }
     memory::apply_and_record(
         data_dir,
         db,

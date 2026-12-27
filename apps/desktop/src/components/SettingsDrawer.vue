@@ -12,6 +12,8 @@ import {
   type SkillMeta,
   type SoulTemplate,
   type UpdateStatus,
+  type UsageBucket,
+  type UsageSummary,
 } from "../api";
 import { providerPresets } from "../constants/providers";
 import MemoryDrawer from "./MemoryDrawer.vue";
@@ -107,6 +109,69 @@ watch(
       scrollEl.value?.scrollTo({ top: 0 });
     }
   },
+);
+
+// 用量参考（仅「模型」页签拉取，失败静默不影响其他设置）。
+const usage = ref<UsageSummary | null>(null);
+const usageLoading = ref(false);
+const usageClearOpen = ref(false);
+const clearingUsage = ref(false);
+
+function formatTokens(value: number): string {
+  if (value < 1000) return String(value);
+  if (value < 10000) return `${(value / 1000).toFixed(1)} 千`;
+  return `${(value / 10000).toFixed(1)} 万`;
+}
+
+function usageBucketText(bucket: UsageBucket): string {
+  if (bucket.request_count === 0 && bucket.estimated_count === 0) return "暂无记录";
+  return `输入 ${formatTokens(bucket.prompt_tokens)} · 输出 ${formatTokens(bucket.completion_tokens)}`;
+}
+
+const cacheHitPercent = computed(() => {
+  const total = usage.value?.total;
+  if (!total || total.cached_tokens <= 0 || total.prompt_tokens <= 0) return 0;
+  return Math.round((total.cached_tokens / total.prompt_tokens) * 100);
+});
+
+async function loadUsage() {
+  usageLoading.value = true;
+  try {
+    usage.value = await api.usageSummary();
+  } catch {
+    // 用量卡片失败时静默保持旧数据，不弹错误。
+  } finally {
+    usageLoading.value = false;
+  }
+}
+
+function cancelClearUsage() {
+  usageClearOpen.value = false;
+}
+
+async function confirmClearUsage() {
+  if (clearingUsage.value) return;
+  clearingUsage.value = true;
+  try {
+    usage.value = await api.clearUsageSummary();
+    usageClearOpen.value = false;
+  } catch (err) {
+    emit("toast", errorText(err));
+  } finally {
+    clearingUsage.value = false;
+  }
+}
+
+// 注意：此 watch 必须位于 `const activeTab` 声明之后——immediate 会同步读取 activeTab.value。
+watch(
+  () => [props.open, activeTab.value],
+  ([open, tab]) => {
+    if (open && tab === "model") {
+      usageClearOpen.value = false;
+      void loadUsage();
+    }
+  },
+  { immediate: true },
 );
 
 const activeAgent = computed<AgentMeta>(() => {
@@ -970,6 +1035,74 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
             <p class="mt-1.5 text-[11px] leading-relaxed text-muted">
               {{ efforts.find((e) => e.value === effort)?.hint }}
             </p>
+          </div>
+        </section>
+        <section>
+          <div class="mb-2 flex items-center justify-between">
+            <h2 class="text-[12px] font-medium text-muted">用量参考</h2>
+            <button
+              v-if="usage && (usage.total.request_count > 0 || usage.total.estimated_count > 0)"
+              type="button"
+              class="shrink-0 rounded-[var(--radius-sm)] border border-line bg-white px-2 py-1 text-[11px] font-medium text-ink transition-colors hover:bg-canvas disabled:opacity-60"
+              :disabled="clearingUsage"
+              @click="usageClearOpen = !usageClearOpen"
+            >
+              清零
+            </button>
+          </div>
+          <div class="rounded-[var(--radius-lg)] border border-line bg-white p-3">
+            <p v-if="usageLoading && !usage" class="text-[11px] text-muted">加载中…</p>
+            <template v-else-if="usage">
+              <div class="space-y-1.5">
+                <div
+                  v-for="row in [
+                    { label: '今日', bucket: usage.today },
+                    { label: '近 7 天', bucket: usage.last_7_days },
+                    { label: '累计', bucket: usage.total },
+                  ]"
+                  :key="row.label"
+                  class="flex items-center justify-between gap-2"
+                >
+                  <span class="shrink-0 text-[12px] text-ink">{{ row.label }}</span>
+                  <span class="truncate text-[12px] text-muted" :title="usageBucketText(row.bucket)">
+                    {{ usageBucketText(row.bucket) }}
+                  </span>
+                </div>
+              </div>
+              <p
+                v-if="usage.total.cached_tokens > 0 && usage.total.prompt_tokens > 0"
+                class="mt-2 text-[11px] leading-relaxed text-muted"
+              >
+                累计缓存命中 {{ cacheHitPercent }}%（复用前缀可省额度）
+              </p>
+              <p v-if="usage.total.estimated_count > 0" class="mt-1 text-[11px] leading-relaxed text-muted">
+                部分模型未返回明细，已按字数估算补全。
+              </p>
+              <div
+                v-if="usageClearOpen"
+                class="mt-2 flex items-center justify-between gap-2 rounded-[var(--radius-sm)] bg-canvas px-2.5 py-2"
+              >
+                <span class="text-[11px] text-muted">清空本地用量记录？</span>
+                <span class="flex shrink-0 gap-2">
+                  <button
+                    type="button"
+                    class="rounded-[var(--radius-sm)] border border-line bg-white px-2 py-1 text-[11px] text-ink transition-colors hover:bg-canvas"
+                    @click="cancelClearUsage"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    class="rounded-[var(--radius-sm)] bg-[#B91C1C] px-2 py-1 text-[11px] font-medium text-white disabled:opacity-60"
+                    :disabled="clearingUsage"
+                    @click="confirmClearUsage"
+                  >
+                    确认清零
+                  </button>
+                </span>
+              </div>
+            </template>
+            <p v-else class="text-[11px] text-muted">暂无记录</p>
           </div>
         </section>
       </template>
