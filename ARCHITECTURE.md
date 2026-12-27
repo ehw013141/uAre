@@ -136,6 +136,8 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 
 ## 10. 决策记录
 
+- TASK-UARE-UI-LAYOUT-PHILOSOPHY：UI 人机交互哲学正式入宪（新增 §11，不动 §1–§10 编号）；`MessageStream` 滚动容器复用 `scroll-thin`，AI 回复列宽由 `max-w-[78%]` 改为 `max-w-[calc(100%-76px)]`，与左侧头像区（`16px + 28px + 10px = 54px`）严格对称，用户气泡仍为 `max-w-[78%]`；设置入口按心智模型拆流——左下角单齿轮直达「系统设置（模型 / 通用）」，顶栏 `⋯` 专管「伙伴设置（伙伴 / 能力）」，`SettingsDrawer` 新增 `mode?: "partner" | "system"` 并用互斥 `v-if` 链隔离四页签；更新绿点由 `⋯` 迁至左下角齿轮与侧栏收起态 `☰` 按钮，设置内仅在「通用」页签保留；错误横幅「去检查密钥 / 去换个模型」继续走 `openSettings("model")` 直达系统设置 → 模型；零后端、零契约、零依赖改动。
+
 - TASK-UARE-USAGE-TRACKING：`chat.db` 增量新增 `usage_daily` 表（`PRIMARY KEY (day, model)`，向后兼容建表，不改既有表结构、零新依赖）；`uare-storage::db` 新增 `record_usage`（全零输入 no-op、`cached_tokens` 钳位、UPSERT 原子累加）、`get_usage_summary`（今日 / 近 7 天 / 累计三窗口）与 `clear_usage`；`client.rs` 新增 `TokenUsage` 与 `parse_usage_json`（兼容 OpenAI `cached_tokens`、DeepSeek `prompt_cache_hit_tokens` 与兼容网关 `cache_read_input_tokens`，钳位到 prompt），流式末包 `"choices": []` 携带的 `usage` 必须先于 delta 检查解析；`build_body` 增加 `include_usage`，上游 400/422 提及 `stream_options` 时立即摘掉重试、终态兜底前含图路径之外静默降级一次（保持既有 2 次请求断言），拿不到精确 usage 时按字数估算记 `estimated_requests`；`memory_extractor` 新增 `extract_ops_with_usage`（缺 usage 时按 system+user 与输出字数估算），`run_turn` 与记忆抽取静默入账（记账失败不影响主对话）；日期窗口由引擎 `runner::local_usage_dates`（chrono）统一提供，桌面壳零新依赖；新增 IPC `get_usage_summary` / `clear_usage_summary` 与「模型」页签「用量参考」卡片（今日/近 7 天/累计、缓存命中提示、估算兜底提示、内联二次确认清零）；不在聊天窗显示 Token 数字，不做费用换算与图表。
 
 - Phase P2-D（TASK-UARE-UPDATER-TRAY）：更新只用官方 `tauri-plugin-updater`（唯一新增 Rust 依赖，零前端新依赖、不引入 `tauri-plugin-process`），`plugins.updater` 写入已核验公钥、`windows.installMode = "passive"` 与 GitHub Release 官方源 `releases/latest/download/latest.json`；`bundle.createUpdaterArtifacts` 在 `tauri.conf.json` 保持 `false`，CI 追加 `--config src-tauri/tauri.release.conf.json` 才开启签名产物并透传 `TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)`，本地构建无需私钥；`UpdateManager` 托管 `UpdateStatus`（`kind` 标签序列化），`Checking`/`Downloading` 期间重复触发直接返回当前状态，已下载包仅存进程内存；`install_ready_update` 先 `cancel_all` + `deny_all` 再 `install` 并 `restart`；`open_release_page` 白名单仅放行 `https://github.com/ehw013141/uAre/releases` 前缀；`AppPaths::resolve().is_portable` 为真时只进 `PortableAvailable`，绝不下载安装器；静默检查失败保持 `Idle`，手动失败映射大白话；托盘三态图标 `OnceLock` 预缓存（原图 / 红点图 / 全透明帧），闪动器全局单例 `CancellationToken` 550ms 切换，幂等启动，`show_main_window`、主窗 `Focused(true)`、未读归零、关闭闪烁提醒、退出应用 5 处停闪并恢复静态图标；`emit_completion_notice` 改为按 `UiPresenceState::background_alert` 分流（可见但失焦闪任务栏，藏托盘闪托盘图标）；未改版本号（仍 0.1.2）、未改 DB Schema、未改 `capabilities/default.json`、未触碰任何私钥文件。
@@ -153,3 +155,24 @@ templates/default-kit    编译内嵌的官方底模（无隐私、无私人路�
 - Phase 2B-2（TASK-UARE-008）：`policy.toml` 增量增加 `enabled_skills`、`global_policy.fetch_url = "auto"` 与 `global_policy.run_shell = "ask"`（均 `serde(default)` 兼容旧配置）；审批决定新增 `allow_always`，命中后持久化对应工具策略为 `auto`，`reset_agent_policy_defaults` 可一键恢复默认并保留 `scope` 与 `enabled_skills`；`run_shell` 在 `workspace` 模式硬拒、仅 `global` 下按策略审批或自动，超时 30 秒默认/120 秒上限并强杀进程树；`fetch_url` 双层 SSRF 校验（发起与每一跳重定向）与 2MB 截断；技能采用「系统提示仅列索引 + `read_skill` 按需读全文」两段加载，且只能读取已启用技能；不引入 PNG 卡片、二维码或 MCP。
 - Phase 2B-1（TASK-UARE-007）：`conversations` 增量追加可空列 `parent_conversation_id` 与 `forked_from_message_id`；`parent_title` 由 `LEFT JOIN` 实时查出，原会话删除后自然为 `None`；分叉事务内克隆 `id <= message_id` 的消息、`message_tool_calls` 与附件并物理拷贝至分支专属附件目录，失败即清理目录并回滚；分叉不复制 `memory_revisions`，也不触发记忆提取；本轮不引入 `run_shell`、`fetch_url`、`SKILL.md` 加载器、PNG 卡片或 MCP。
 - Phase 2A（TASK-UARE-006）：新增 `message_tool_calls` 与 `file_audit_logs` 表（增量建表兼容 v0.1.0）；伙伴 `policy.toml` 默认 `scope = "workspace"`，`global` 下按 `[global_policy]` 决定自动或审批，任何 scope 均硬拒修改/删除 `{data_dir}` 核心数据；流式事件扩展 `tool_started` / `approval_required` / `tool_finished`；审批仅存内存、按会话取消与超时自动拒绝，`allow_session_write` 仅本轮 `write_file` 有效；不引入 `run_shell`、`fetch_url`、`SKILL.md` 加载器、PNG 卡片或 MCP。
+
+## 11. UI 人机交互哲学
+
+> 总纲：**聊天软件的外壳（安静克制），主力 Agent 的内功**。普通人零学习成本，进阶用户本地明文全透明。
+
+### 五大原则
+
+1. **显性主路径、折叠过程噪音**：高频结果动作（「复制回答 / 创建分支」）常驻气泡底部；隐藏思维链永不外显（见 §4）；2 步及以上的工具调用自动折叠为单行汇总条，不逐条撑开聊天流；消息区保持微信式吸底滚动，新内容不打断阅读。
+2. **全界面大白话、隔离工程黑话**：界面不出现 `temperature`、`max_tokens`、`SQLite`、`SOUL.md` 等术语或内部实现名词；报错必须译为大白话中文，并附一键可点击的出口（如「去检查密钥」「去换个模型」）。
+3. **可感知、可控制、可反悔的陪伴安全感**：记忆与成长沉淀只在对应回复下挂极轻的「已记住 · 撤销」小条，绝不弹窗邀功；工具权限只读免批、修改与命令走内联审批、删除永不可免批；静默更新只亮绿点，不弹催更窗口。
+4. **单窗空间纪律**：默认 `750×760` 单窗双栏，不加多窗口与花哨视觉功能；入口按用户心智模型分流——右上角 `⋯` 管当前伙伴（伙伴 / 能力），左下角齿轮管全局系统（模型 / 通用），统一 Vue 3 + Tailwind 浅色 Token。
+5. **能力扩张铁律**：能用对话解决的不新造复杂表单；新能力落进既有容器（设置抽屉的既有页签、消息流、审批卡），不随版本演进在主窗堆积按钮。
+
+### 六条 UI 一票否决红线
+
+- 禁在界面暴露工程术语与采样参数（`temperature`、`max_tokens` 等）。
+- 禁外显隐藏思维链或任何「内心独白」式内容。
+- 禁多窗口、催更弹窗与无故模态打断。
+- 禁把多步工具调用平铺展开撑爆聊天流。
+- 禁无序拉长设置抽屉或新增零碎入口。
+- 禁引入第二套 UI 框架或孤立样式（前端只允许 Vue 3 + Tailwind CSS，见 §3）。

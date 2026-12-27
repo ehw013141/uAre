@@ -54,6 +54,7 @@ const {
 } = runtime;
 
 const drawerOpen = ref(false);
+const drawerMode = ref<"partner" | "system">("partner");
 const drawerInitialTab = ref<"partner" | "capability" | "model" | "general">("partner");
 const sidebarCollapsed = ref(false);
 const updateStatus = ref<UpdateStatus>({ kind: "idle" });
@@ -114,6 +115,7 @@ async function onAgentUpdated(meta: AgentMeta) {
 }
 
 function openSettings(tab: "partner" | "capability" | "model" | "general" = "partner") {
+  drawerMode.value = tab === "model" || tab === "general" ? "system" : "partner";
   drawerInitialTab.value = tab;
   drawerOpen.value = true;
 }
@@ -226,10 +228,12 @@ onUnmounted(() => {
       :agent="currentAgent"
       :runtimes="runtimes"
       :failures="failures"
+      :has-update-badge="hasUpdateBadge"
       @select="runtime.selectConversation"
       @create="onCreateConversation"
       @delete="runtime.removeConversation"
       @refresh="runtime.refreshConversations"
+      @open-system-settings="openSettings('model')"
       @toast="emit('toast', $event)"
     />
 
@@ -247,6 +251,11 @@ onUnmounted(() => {
             v-if="sidebarCollapsed && hasOtherUnread"
             class="absolute right-0 top-0.5 h-[6px] w-[6px] rounded-full bg-[#EF4444]"
           ></span>
+          <span
+            v-else-if="sidebarCollapsed && hasUpdateBadge"
+            class="absolute right-0 top-0.5 h-[6px] w-[6px] rounded-full bg-[#22C55E]"
+            aria-hidden="true"
+          ></span>
         </button>
         <AgentAvatar :agent="currentAgent" size="md" />
         <div class="min-w-0 flex-1 leading-tight">
@@ -258,15 +267,11 @@ onUnmounted(() => {
         <button
           type="button"
           class="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-sm)] text-[20px] leading-none text-muted transition-colors hover:bg-white hover:text-ink"
-          aria-label="更多设置"
+          aria-label="伙伴设置"
+          title="伙伴设置"
           @click="openSettings('partner')"
         >
           ⋯
-          <span
-            v-if="hasUpdateBadge"
-            class="absolute right-1 top-1 h-[6px] w-[6px] rounded-full bg-[#22C55E]"
-            aria-hidden="true"
-          ></span>
         </button>
       </header>
 
@@ -346,6 +351,7 @@ onUnmounted(() => {
     <SettingsDrawer
       :open="drawerOpen"
       :initial-tab="drawerInitialTab"
+      :mode="drawerMode"
       :active-id="currentAgent.id"
       :active-name="currentAgent.name"
       :presets="presets"

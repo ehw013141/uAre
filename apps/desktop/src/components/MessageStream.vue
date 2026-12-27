@@ -253,7 +253,7 @@ defineExpose({ scrollToBottom });
   <div class="relative flex min-h-0 min-w-0 flex-1 flex-col">
   <main
     ref="scrollRef"
-    class="min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-4"
+    class="scroll-thin min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-4"
     @scroll="onScroll"
     @click="onContentClick"
   >
@@ -277,7 +277,7 @@ defineExpose({ scrollToBottom });
         </div>
         <template v-if="message.role === 'assistant'">
           <AgentAvatar :agent="agent" size="sm" class="mt-0.5" />
-          <div class="flex min-w-0 max-w-[78%] flex-col items-start gap-1">
+          <div class="flex min-w-0 max-w-[calc(100%-76px)] flex-col items-start gap-1">
             <ToolActivityBar v-if="message.tools && message.tools.length > 0" :tools="message.tools" />
             <div
               class="min-w-0 max-w-full rounded-[var(--radius-md)] rounded-tl-[4px] border border-line bg-white px-3.5 py-2.5 text-[14px] leading-relaxed text-ink"

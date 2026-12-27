@@ -20,10 +20,12 @@ import MemoryDrawer from "./MemoryDrawer.vue";
 import AgentAvatar from "./AgentAvatar.vue";
 
 type SettingsTab = "partner" | "capability" | "model" | "general";
+type SettingsMode = "partner" | "system";
 
 const props = defineProps<{
   open: boolean;
   initialTab?: SettingsTab;
+  mode?: SettingsMode;
   activeId: string;
   activeName: string;
   presets: AgentMeta[];
@@ -82,13 +84,28 @@ const clearingKey = ref(false);
 
 const providerOptions = providerPresets;
 
-const tabs: { key: SettingsTab; label: string }[] = [
-  { key: "partner", label: "伙伴" },
-  { key: "capability", label: "能力" },
-  { key: "model", label: "模型" },
-  { key: "general", label: "通用" },
-];
-const activeTab = ref<SettingsTab>("partner");
+const mode = computed<SettingsMode>(() => props.mode ?? "partner");
+const tabSets: Record<SettingsMode, { key: SettingsTab; label: string }[]> = {
+  partner: [
+    { key: "partner", label: "伙伴" },
+    { key: "capability", label: "能力" },
+  ],
+  system: [
+    { key: "model", label: "模型" },
+    { key: "general", label: "通用" },
+  ],
+};
+const tabs = computed(() => tabSets[mode.value]);
+const drawerTitle = computed(() => (mode.value === "system" ? "系统设置" : "伙伴设置"));
+function firstTabFor(target: SettingsMode): SettingsTab {
+  return target === "system" ? "model" : "partner";
+}
+function tabBelongsTo(target: SettingsMode, tab: SettingsTab | undefined): tab is SettingsTab {
+  return tab !== undefined && tabSets[target].some((item) => item.key === tab);
+}
+const activeTab = ref<SettingsTab>(
+  tabBelongsTo(mode.value, props.initialTab) ? props.initialTab : firstTabFor(mode.value),
+);
 const scrollEl = ref<HTMLElement | null>(null);
 const hasUpdateBadge = computed(
   () =>
@@ -105,11 +122,20 @@ watch(
   () => props.open,
   (open, prev) => {
     if (open && !prev) {
-      activeTab.value = props.initialTab ?? "partner";
+      activeTab.value = tabBelongsTo(mode.value, props.initialTab)
+        ? props.initialTab
+        : firstTabFor(mode.value);
       scrollEl.value?.scrollTo({ top: 0 });
     }
   },
 );
+
+watch(mode, (next) => {
+  if (!tabBelongsTo(next, activeTab.value)) {
+    activeTab.value = firstTabFor(next);
+    scrollEl.value?.scrollTo({ top: 0 });
+  }
+});
 
 // 用量参考（仅「模型」页签拉取，失败静默不影响其他设置）。
 const usage = ref<UsageSummary | null>(null);
@@ -652,7 +678,7 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
     aria-label="设置"
   >
     <div class="flex h-[52px] shrink-0 items-center justify-between border-b border-line px-4">
-      <span class="text-[14px] font-semibold text-ink">设置</span>
+      <span class="text-[14px] font-semibold text-ink">{{ drawerTitle }}</span>
       <button
         type="button"
         class="flex h-8 w-8 items-center justify-center rounded-[var(--radius-sm)] text-[18px] leading-none text-muted hover:bg-canvas hover:text-ink"
@@ -665,7 +691,7 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
 
     <div class="shrink-0 border-b border-line px-4 py-2">
       <div
-        class="grid grid-cols-4 gap-1 rounded-[var(--radius-sm)] bg-canvas p-1"
+        class="grid grid-cols-2 gap-1 rounded-[var(--radius-sm)] bg-canvas p-1"
         role="tablist"
         aria-label="设置分类"
       >
