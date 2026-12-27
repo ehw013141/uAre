@@ -88,7 +88,7 @@ uAre 的想法很单纯：**把底下的骨架焊牢，把界面做回一个干�
 
 ### 安装
 
-**直接下安装包**：去 [Releases](https://github.com/ehw013141/uAre/releases/latest) 下载 `uAre_0.3.0_x64-setup.exe`（或 `.msi`）。
+**直接下安装包**：去 [Releases](https://github.com/ehw013141/uAre/releases/latest) 下载 `uAre_0.3.1_x64-setup.exe`（或 `.msi`）。
 
 **从源码跑**：
 
@@ -225,7 +225,7 @@ To be upfront: Windows only for now; no MCP, no plugin marketplace, no multi-win
 
 ### Install
 
-**Grab an installer**: head to [Releases](https://github.com/ehw013141/uAre/releases/latest) and download `uAre_0.3.0_x64-setup.exe` (or the `.msi`).
+**Grab an installer**: head to [Releases](https://github.com/ehw013141/uAre/releases/latest) and download `uAre_0.3.1_x64-setup.exe` (or the `.msi`).
 
 **From source**:
 
