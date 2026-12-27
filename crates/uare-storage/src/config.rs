@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,6 +37,8 @@ pub struct Config {
     pub ui: UiConfig,
     #[serde(default)]
     pub engine: EngineConfig,
+    #[serde(default)]
+    pub provider_profiles: BTreeMap<String, ProviderProfile>,
 }
 
 fn default_schema_version() -> u32 {
@@ -52,6 +55,7 @@ impl Default for Config {
             memory: MemoryConfig::default(),
             ui: UiConfig::default(),
             engine: EngineConfig::default(),
+            provider_profiles: BTreeMap::new(),
         }
     }
 }
@@ -158,6 +162,16 @@ impl Default for ProviderConfig {
             reasoning_effort: ReasoningEffort::Low,
         }
     }
+}
+
+/// 各服务商上次保存的连接配置（只记地址与模型，严禁明文密钥）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderProfile {
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -624,6 +638,85 @@ circuit_breaker_limit = 0
             .filter(|name| name != "config.toml")
             .collect();
         assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_config_without_provider_profiles_deserializes_to_empty_map() {
+        let legacy = r#"
+schema_version = 1
+
+[provider]
+preset = "deepseek"
+base_url = "https://api.deepseek.com"
+model = "deepseek-flash"
+reasoning_effort = "low"
+"#;
+        let parsed: Config = toml::from_str(legacy).unwrap();
+        assert!(parsed.provider_profiles.is_empty());
+        assert_eq!(parsed, Config::default());
+
+        let dir = temp_dir("profiles-legacy");
+        fs::write(config_path(&dir), legacy).unwrap();
+        let loaded = load_config(&dir).unwrap();
+        assert!(loaded.provider_profiles.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_profiles_rejects_unknown_api_key_field() {
+        let tampered = r#"
+schema_version = 1
+
+[provider]
+preset = "deepseek"
+base_url = "https://api.deepseek.com"
+model = "deepseek-flash"
+reasoning_effort = "low"
+
+[provider_profiles.deepseek]
+base_url = "https://api.deepseek.com"
+model = "deepseek-flash"
+api_key = "should-be-rejected"
+"#;
+        let err = toml::from_str::<Config>(tampered)
+            .expect_err("provider_profiles 中出现 api_key 必须被 deny_unknown_fields 硬拒");
+        assert!(err.to_string().contains("api_key"), "{err}");
+    }
+
+    #[test]
+    fn provider_profiles_roundtrip_without_plaintext_key() {
+        let dir = temp_dir("profiles-roundtrip");
+        let mut cfg = Config::default();
+        cfg.provider_profiles.insert(
+            "deepseek".to_string(),
+            ProviderProfile {
+                base_url: "https://api.deepseek.com".to_string(),
+                model: "deepseek-chat".to_string(),
+            },
+        );
+        cfg.provider_profiles.insert(
+            "openai".to_string(),
+            ProviderProfile {
+                base_url: "https://api.openai.com/v1".to_string(),
+                model: "gpt-4o-mini".to_string(),
+            },
+        );
+        save_config(&dir, &cfg).unwrap();
+
+        let text = fs::read_to_string(config_path(&dir)).unwrap();
+        assert!(!text.contains("api_key"), "{text}");
+        assert!(text.contains("[provider_profiles.deepseek]"), "{text}");
+
+        let reloaded = load_config(&dir).unwrap();
+        assert_eq!(reloaded, cfg);
+        assert_eq!(
+            reloaded
+                .provider_profiles
+                .get("deepseek")
+                .map(|profile| profile.model.as_str()),
+            Some("deepseek-chat")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

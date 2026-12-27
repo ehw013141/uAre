@@ -28,7 +28,13 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  "preferences-updated": [payload: { reasoning_effort: ReasoningEffort; notifications: NotificationsConfig }];
+  "preferences-updated": [
+    payload: {
+      reasoning_effort: ReasoningEffort;
+      notifications: NotificationsConfig;
+      provider?: ProviderConfig;
+    },
+  ];
   "agent-updated": [agent: AgentMeta];
   "key-cleared": [];
   toast: [text: string];

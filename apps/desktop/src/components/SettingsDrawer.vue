@@ -8,6 +8,7 @@ import {
   type NotificationsConfig,
   type PermissionScope,
   type ProviderConfig,
+  type ProviderProfile,
   type ReasoningEffort,
   type SkillMeta,
   type SoulTemplate,
@@ -37,7 +38,13 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: [];
   "switch-agent": [agentId: string];
-  "preferences-updated": [payload: { reasoning_effort: ReasoningEffort; notifications: NotificationsConfig }];
+  "preferences-updated": [
+    payload: {
+      reasoning_effort: ReasoningEffort;
+      notifications: NotificationsConfig;
+      provider?: ProviderConfig;
+    },
+  ];
   "agent-updated": [agent: AgentMeta];
   "key-cleared": [];
   toast: [text: string];
@@ -81,8 +88,41 @@ const savingName = ref(false);
 const avatarBusy = ref(false);
 const clearKeyOpen = ref(false);
 const clearingKey = ref(false);
+const savedPresets = ref<string[]>([]);
+const profiles = ref<Record<string, ProviderProfile>>({});
+// 按 preset 做会话内内存缓存：动态拉取的模型列表。
+const dynamicModels = ref<Record<string, string[]>>({});
+const modelDropdownOpen = ref(false);
+const modelFilterActive = ref(false);
 
 const providerOptions = providerPresets;
+
+const isPresetSaved = computed(() => savedPresets.value.includes(presetId.value));
+const selectedProviderLabel = computed(
+  () => providerPresets.find((item) => item.id === presetId.value)?.label ?? presetId.value,
+);
+// 已选模型/预设推荐置顶，其余动态模型按字典序排在下方。
+const orderedModelOptions = computed<string[]>(() => {
+  const option = providerPresets.find((item) => item.id === presetId.value);
+  const recommended = option?.models ?? [];
+  const dynamic = dynamicModels.value[presetId.value] ?? [];
+  const ordered: string[] = [];
+  const push = (value: string) => {
+    const id = value.trim();
+    if (id && !ordered.includes(id)) ordered.push(id);
+  };
+  const selected = model.value.trim();
+  if (selected && (recommended.includes(selected) || dynamic.includes(selected))) push(selected);
+  recommended.forEach(push);
+  [...dynamic].sort((a, b) => a.localeCompare(b)).forEach(push);
+  return ordered;
+});
+const visibleModelOptions = computed<string[]>(() => {
+  const ordered = orderedModelOptions.value;
+  const query = model.value.trim().toLowerCase();
+  if (!modelFilterActive.value || !query) return ordered;
+  return ordered.filter((item) => item.toLowerCase().includes(query));
+});
 
 const mode = computed<SettingsMode>(() => props.mode ?? "partner");
 const tabSets: Record<SettingsMode, { key: SettingsTab; label: string }[]> = {
@@ -195,6 +235,7 @@ watch(
     if (open && tab === "model") {
       usageClearOpen.value = false;
       void loadUsage();
+      void loadProviderProfiles();
     }
   },
   { immediate: true },
@@ -278,13 +319,94 @@ function cancelClearKey() {
   clearKeyOpen.value = false;
 }
 
+async function loadProviderProfiles() {
+  try {
+    const view = await api.providerProfiles();
+    savedPresets.value = view.saved_presets;
+    profiles.value = view.profiles;
+  } catch {
+    // 读不到档案时沿用静态预设，不弹错。
+  }
+  if (isPresetSaved.value) apiKey.value = "";
+  void fetchProviderModels(presetId.value);
+}
+
+async function fetchProviderModels(id: string, force = false) {
+  if (!savedPresets.value.includes(id)) return;
+  if (!force && dynamicModels.value[id]) return;
+  const base =
+    (presetId.value === id ? baseUrl.value.trim() : "") ||
+    profiles.value[id]?.base_url?.trim() ||
+    providerPresets.find((item) => item.id === id)?.base_url?.trim() ||
+    "";
+  if (!base) return;
+  try {
+    const list = await api.listProviderModels(id, base);
+    if (list.length > 0) {
+      dynamicModels.value = { ...dynamicModels.value, [id]: list };
+    }
+  } catch {
+    // 失败静默退回静态推荐清单，不阻塞切换。
+  }
+}
+
+const modelFieldEl = ref<HTMLElement | null>(null);
+
+function expandModelDropdown() {
+  modelFilterActive.value = false;
+  modelDropdownOpen.value = visibleModelOptions.value.length > 0;
+}
+
+function onModelInput() {
+  modelFilterActive.value = true;
+  modelDropdownOpen.value = visibleModelOptions.value.length > 0;
+}
+
+function closeModelDropdown() {
+  modelDropdownOpen.value = false;
+  modelFilterActive.value = false;
+}
+
+function toggleModelDropdown() {
+  if (modelDropdownOpen.value) {
+    closeModelDropdown();
+    return;
+  }
+  expandModelDropdown();
+}
+
+function onModelEsc(event: KeyboardEvent) {
+  if (!modelDropdownOpen.value) return;
+  event.preventDefault();
+  event.stopPropagation();
+  closeModelDropdown();
+}
+
+function onModelFieldFocusOut(event: FocusEvent) {
+  const next = event.relatedTarget as Node | null;
+  if (!next || !modelFieldEl.value?.contains(next)) closeModelDropdown();
+}
+
+function selectModel(id: string) {
+  model.value = id;
+  closeModelDropdown();
+}
+
 async function confirmClearKey() {
   if (clearingKey.value) return;
   clearingKey.value = true;
   try {
-    await api.clearApiKey();
+    const result = await api.clearProviderApiKey(presetId.value);
+    savedPresets.value = result.saved_presets;
+    apiKey.value = "";
     clearKeyOpen.value = false;
-    emit("key-cleared");
+    connectError.value = "";
+    connectOk.value = "";
+    if (result.all_cleared) {
+      emit("key-cleared");
+    } else {
+      emit("toast", `已清除「${selectedProviderLabel.value}」的本地密钥`);
+    }
   } catch (err) {
     emit("toast", errorText(err));
   } finally {
@@ -455,11 +577,16 @@ watch(
 
 watch(presetId, (id) => {
   const option = providerPresets.find((p) => p.id === id);
-  if (!option) return;
-  baseUrl.value = option.base_url;
-  model.value = option.model;
+  const profile = profiles.value[id];
+  const savedBase = profile?.base_url?.trim();
+  const savedModel = profile?.model?.trim();
+  baseUrl.value = savedBase || option?.base_url || "";
+  model.value = savedModel || option?.model || "";
+  apiKey.value = "";
   connectError.value = "";
   connectOk.value = "";
+  closeModelDropdown();
+  void fetchProviderModels(id);
 });
 
 function chooseAgent(agent: AgentMeta) {
@@ -560,7 +687,7 @@ async function connectProvider() {
     connectError.value = "请先填写模型名称。";
     return;
   }
-  if (!apiKey.value.trim()) {
+  if (!isPresetSaved.value && !apiKey.value.trim()) {
     connectError.value = "请填写访问密钥后再测试连接。";
     return;
   }
@@ -570,16 +697,27 @@ async function connectProvider() {
       preset: presetId.value,
       base_url: baseUrl.value.trim(),
       model: model.value.trim(),
-      api_key: apiKey.value.trim(),
+      // 已存密钥的服务商传空串，由后端从本机凭据管理器复用，界面不回传密钥。
+      api_key: isPresetSaved.value ? "" : apiKey.value.trim(),
       reasoning_effort: effort.value,
     });
     apiKey.value = "";
     baseUrl.value = saved.base_url;
     model.value = saved.model;
+    if (!savedPresets.value.includes(saved.preset)) {
+      savedPresets.value = [...savedPresets.value, saved.preset];
+    }
+    profiles.value = {
+      ...profiles.value,
+      [saved.preset]: { base_url: saved.base_url, model: saved.model },
+    };
+    closeModelDropdown();
+    void fetchProviderModels(saved.preset, true);
     connectOk.value = "连接成功，新的模型设置已保存。";
     emit("preferences-updated", {
       reasoning_effort: saved.reasoning_effort,
       notifications: { ...notify },
+      provider: saved,
     });
   } catch (err) {
     connectError.value = errorText(err);
@@ -961,7 +1099,7 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
               :disabled="connecting"
             >
               <option v-for="item in providerOptions" :key="item.id" :value="item.id">
-                {{ item.label }}
+                {{ item.label }}{{ savedPresets.includes(item.id) ? "（已连接）" : "" }}
               </option>
             </select>
 
@@ -978,16 +1116,64 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
             />
 
             <label class="mb-1 block text-[11px] text-muted" for="drawer-model">模型名称</label>
-            <input
-              id="drawer-model"
-              v-model="model"
-              type="text"
-              autocomplete="off"
-              spellcheck="false"
-              placeholder="例如 deepseek-flash"
-              class="mb-2 w-full rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
-              :disabled="connecting"
-            />
+            <div ref="modelFieldEl" class="relative mb-2" @focusout="onModelFieldFocusOut">
+              <input
+                id="drawer-model"
+                v-model="model"
+                type="text"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="例如 deepseek-flash"
+                class="w-full rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 pr-8 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
+                :disabled="connecting"
+                @focus="expandModelDropdown"
+                @input="onModelInput"
+                @keydown.esc="onModelEsc"
+              />
+              <button
+                type="button"
+                class="absolute top-1/2 right-1 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-[var(--radius-xs)] text-muted transition-colors hover:text-ink disabled:opacity-60"
+                aria-label="展开模型列表"
+                :disabled="connecting"
+                @mousedown.prevent
+                @click="toggleModelDropdown"
+              >
+                <span
+                  class="text-[9px] leading-none transition-transform"
+                  :class="modelDropdownOpen ? 'rotate-180' : ''"
+                  >▼</span
+                >
+              </button>
+              <div
+                v-if="modelDropdownOpen && visibleModelOptions.length > 0"
+                class="scroll-thin absolute top-full right-0 left-0 z-20 mt-1 max-h-[220px] overflow-x-hidden overflow-y-auto rounded-[var(--radius-sm)] border border-line bg-white py-1 shadow-[0_8px_24px_rgba(16,24,40,0.12)]"
+                role="listbox"
+                aria-label="模型列表"
+              >
+                <button
+                  v-for="item in visibleModelOptions"
+                  :key="item"
+                  type="button"
+                  role="option"
+                  :aria-selected="item === model.trim()"
+                  class="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[12px] transition-colors"
+                  :class="
+                    item === model.trim()
+                      ? 'bg-canvas font-medium text-accent'
+                      : 'text-ink hover:bg-canvas'
+                  "
+                  @mousedown.prevent
+                  @click="selectModel(item)"
+                >
+                  <span class="min-w-0 flex-1 truncate">{{ item }}</span>
+                  <span
+                    v-if="item === model.trim()"
+                    class="shrink-0 text-[11px] font-semibold text-accent"
+                    >✓</span
+                  >
+                </button>
+              </div>
+            </div>
 
             <label class="mb-1 block text-[11px] text-muted" for="drawer-api-key">访问密钥</label>
             <input
@@ -995,9 +1181,14 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
               v-model="apiKey"
               type="password"
               autocomplete="off"
-              placeholder="重新连接时填写"
-              class="mb-2.5 w-full rounded-[var(--radius-sm)] border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-muted/60 focus:border-accent"
-              :disabled="connecting"
+              :placeholder="isPresetSaved ? '已保存本地密钥，无需重填' : '重新连接时填写'"
+              class="mb-2.5 w-full rounded-[var(--radius-sm)] border px-2.5 py-1.5 text-[12px] outline-none placeholder:text-muted/60 focus:border-accent"
+              :class="
+                isPresetSaved
+                  ? 'bg-canvas text-muted cursor-not-allowed border-line'
+                  : 'bg-white text-ink border-line'
+              "
+              :disabled="connecting || isPresetSaved"
             />
 
             <p
@@ -1027,12 +1218,13 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
             </button>
 
             <button
+              v-if="isPresetSaved"
               type="button"
-              class="mt-2 flex h-8 w-full items-center justify-center rounded-[var(--radius-sm)] border border-line bg-white text-[12px] font-medium text-[#B91C1C] transition-colors hover:bg-canvas"
+              class="mt-2 flex h-8 w-full items-center justify-center rounded-[var(--radius-sm)] border border-line bg-white text-[12px] font-medium text-[#B91C1C] transition-colors hover:bg-canvas disabled:opacity-60"
               :disabled="connecting"
               @click="askClearKey"
             >
-              清除本地密钥
+              清除当前密钥
             </button>
 
           </div>
@@ -1299,9 +1491,12 @@ const notifyRows: { key: keyof NotificationsConfig; label: string; hint: string 
     <div
       class="w-[300px] max-w-full rounded-[var(--radius-lg)] bg-white p-4 shadow-[0_12px_32px_rgba(16,24,40,0.18)]"
     >
-      <h3 class="text-[14px] font-semibold text-ink">清除本地密钥？</h3>
+      <h3 class="text-[14px] font-semibold text-ink">清除「{{ selectedProviderLabel }}」的密钥？</h3>
       <p class="mt-2 text-[12px] leading-relaxed text-muted">
-        清除后这台电脑不再保存访问密钥，界面会回到首次引导页，重新填写即可继续使用。
+        清除后这台电脑不再保存该服务商的访问密钥，密钥框会恢复为可填写状态；其他服务商保存的密钥不受影响。
+        <template v-if="savedPresets.length <= 1"
+          >清除后已无可用密钥，界面会回到首次引导页。</template
+        >
       </p>
       <div class="mt-4 flex justify-end gap-2">
         <button

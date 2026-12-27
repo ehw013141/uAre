@@ -4,12 +4,14 @@
 use std::path::Path;
 use std::time::Duration;
 
+use uare_storage::config::ProviderProfile;
 use uare_storage::{
-    chat_completions_url, normalize_base_url, update_config, vault, ProviderConfig, ProviderInput,
-    StorageError,
+    chat_completions_url, load_config, normalize_base_url, update_config, vault, ProviderConfig,
+    ProviderInput, StorageError,
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const MODELS_TIMEOUT: Duration = Duration::from_secs(8);
 
 fn map_reqwest(err: reqwest::Error) -> StorageError {
     if err.is_timeout() {
@@ -148,24 +150,105 @@ pub async fn test_and_save_provider(
     if model.is_empty() {
         return Err(StorageError::Provider("请先填写模型名称。".to_string()));
     }
-    let api_key = input.api_key.trim().to_string();
-    if api_key.is_empty() {
-        return Err(StorageError::Provider("请先填写访问密钥。".to_string()));
-    }
+    let preset = vault::normalize_preset(&input.preset);
+    let input_key = input.api_key.trim().to_string();
+    let resolved_key = if input_key.is_empty() {
+        // 密钥框锁定/留空时只读目标单槽；仅当目标正是当前活跃服务商时，
+        // 才先触发一次旧全局槽迁移（绝不跨服务商读旧密钥）。
+        let is_active = load_config(data_dir)
+            .map(|cfg| preset == vault::normalize_preset(&cfg.provider.preset))
+            .unwrap_or(false);
+        if is_active {
+            let _ = vault::migrate_legacy_api_key(&preset);
+        }
+        match vault::load_provider_api_key(&preset)? {
+            Some(key) if !key.trim().is_empty() => key.trim().to_string(),
+            _ => return Err(StorageError::Provider("请先填写访问密钥。".to_string())),
+        }
+    } else {
+        input_key
+    };
 
-    probe_provider(&base_url, &model, &api_key).await?;
+    probe_provider(&base_url, &model, &resolved_key).await?;
 
-    vault::save_api_key(&api_key)?;
+    vault::save_provider_api_key(&preset, &resolved_key)?;
 
     let cfg = update_config(data_dir, |cfg| {
         cfg.provider = ProviderConfig {
-            preset: input.preset.trim().to_string(),
-            base_url,
-            model,
+            preset: preset.clone(),
+            base_url: base_url.clone(),
+            model: model.clone(),
             reasoning_effort: input.reasoning_effort,
         };
+        cfg.provider_profiles.insert(
+            preset.clone(),
+            ProviderProfile {
+                base_url: base_url.clone(),
+                model: model.clone(),
+            },
+        );
     })?;
     Ok(cfg.provider)
+}
+
+/// 动态拉取服务商模型列表：`GET <base_url>/models`，超时 8 秒。
+pub async fn list_provider_models(
+    base_url: &str,
+    api_key: &str,
+) -> Result<Vec<String>, StorageError> {
+    fetch_models_with_timeout(base_url, api_key, MODELS_TIMEOUT).await
+}
+
+async fn fetch_models_with_timeout(
+    base_url: &str,
+    api_key: &str,
+    timeout: Duration,
+) -> Result<Vec<String>, StorageError> {
+    let base = normalize_base_url(base_url);
+    if base.is_empty() {
+        return Err(StorageError::Provider("请先填写服务地址。".to_string()));
+    }
+    let url = format!("{base}/models");
+    let (status, body) = tokio::time::timeout(timeout, async {
+        let response = crate::shared_llm_client()
+            .get(&url)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {}", api_key.trim()),
+            )
+            .send()
+            .await
+            .map_err(map_reqwest)?;
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap_or_default();
+        Ok::<(u16, String), StorageError>((status, body))
+    })
+    .await
+    .map_err(|_| {
+        StorageError::Provider("连接超时了，请检查网络或服务地址后重试。".to_string())
+    })??;
+    if !(200..300).contains(&status) {
+        return Err(status_error(status, &body));
+    }
+    let value: serde_json::Value = serde_json::from_str(&body).map_err(|_| {
+        StorageError::Provider("模型列表返回的格式没有看懂，请稍后再试。".to_string())
+    })?;
+    let mut models: Vec<String> = value
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("id").and_then(serde_json::Value::as_str))
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    models.sort();
+    models.dedup();
+    Ok(models)
 }
 
 #[cfg(test)]
@@ -300,5 +383,57 @@ mod tests {
                 "状态 {code} 的报错应包含「{expected}」，实际: {text}"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_provider_models_parses_dedupes_and_sorts_ids() {
+        let base = spawn_mock_body_server(
+            200,
+            r#"{"object":"list","data":[{"id":"qwen-max"},{"id":"deepseek-chat"},{"id":"  qwen-max  "},{"id":"deepseek-reasoner"},{"id":""},{"id":"   "},{"name":"no-id"},{"id":"deepseek-chat"}]}"#,
+        )
+        .await;
+        let models = list_provider_models(&base, "sk-test").await.unwrap();
+        assert_eq!(
+            models,
+            vec![
+                "deepseek-chat".to_string(),
+                "deepseek-reasoner".to_string(),
+                "qwen-max".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_provider_models_returns_error_on_non_2xx() {
+        let base = spawn_mock_body_server(401, r#"{"error":{"message":"invalid api key"}}"#).await;
+        let err = list_provider_models(&base, "sk-test")
+            .await
+            .expect_err("非 2xx 必须返回错误");
+        let StorageError::Provider(text) = err else {
+            panic!("应映射为 StorageError::Provider，实际: {err:?}");
+        };
+        assert!(text.contains("访问密钥无效"), "{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_provider_models_times_out_when_server_never_responds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        let base = format!("http://{addr}");
+        // 用短超时验证超时分支，公开入口固定为 8 秒。
+        let err = fetch_models_with_timeout(&base, "sk-test", Duration::from_millis(150))
+            .await
+            .expect_err("服务端不响应必须超时报错");
+        let StorageError::Provider(text) = err else {
+            panic!("应映射为 StorageError::Provider，实际: {err:?}");
+        };
+        assert!(text.contains("连接超时"), "{text}");
     }
 }

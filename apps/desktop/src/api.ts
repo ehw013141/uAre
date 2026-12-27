@@ -81,6 +81,22 @@ export interface ProviderInput {
   reasoning_effort: ReasoningEffort;
 }
 
+export interface ProviderProfile {
+  base_url: string;
+  model: string;
+}
+
+export interface ProviderProfilesView {
+  saved_presets: string[];
+  profiles: Record<string, ProviderProfile>;
+}
+
+export interface ClearKeyResult {
+  cleared_preset: string;
+  saved_presets: string[];
+  all_cleared: boolean;
+}
+
 export interface Conversation {
   id: string;
   agent_id: string;
@@ -346,6 +362,11 @@ export const api = {
   bootstrapState: () => invoke<BootstrapState>("get_bootstrap_state"),
   testAndSaveProvider: (input: ProviderInput) =>
     invoke<ProviderConfig>("test_and_save_provider", { input }),
+  providerProfiles: () => invoke<ProviderProfilesView>("get_provider_profiles"),
+  listProviderModels: (preset: string, baseUrl: string) =>
+    invoke<string[]>("list_provider_models", { preset, baseUrl }),
+  clearProviderApiKey: (preset: string) =>
+    invoke<ClearKeyResult>("clear_provider_api_key", { preset }),
   updatePreferences: (reasoningEffort: ReasoningEffort, notifications: NotificationsConfig) =>
     invoke<{ provider: ProviderConfig; notifications: NotificationsConfig }>(
       "update_preferences",

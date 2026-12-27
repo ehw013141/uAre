@@ -8,6 +8,7 @@ import {
   type AgentMeta,
   type BootstrapState,
   type NotificationsConfig,
+  type ProviderConfig,
   type ReasoningEffort,
 } from "./api";
 
@@ -82,11 +83,14 @@ function onKeyCleared() {
 function onPreferences(payload: {
   reasoning_effort: ReasoningEffort;
   notifications: NotificationsConfig;
+  provider?: ProviderConfig;
 }) {
   if (!boot.value) return;
   boot.value = {
     ...boot.value,
-    provider: { ...boot.value.provider, reasoning_effort: payload.reasoning_effort },
+    provider: payload.provider
+      ? { ...payload.provider }
+      : { ...boot.value.provider, reasoning_effort: payload.reasoning_effort },
     notifications: { ...payload.notifications },
   };
 }

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -9,6 +10,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use tokio_util::sync::CancellationToken;
 use uare_engine::dream::{self, DreamOutcome};
+use uare_engine::provider::list_provider_models as engine_list_provider_models;
 use uare_engine::runner::{
     self, ApprovalGate, ApprovalRequest, PersistDecision, PreparedTurn, RunnerHooks, RunnerPhase,
     ToolStepEvent,
@@ -22,6 +24,7 @@ use uare_storage::agents::{
     update_agent_greeting, update_agent_name as storage_update_agent_name, DEFAULT_AGENT_NAME,
 };
 use uare_storage::attachments::{self, StagedAttachment, StagedBlob};
+use uare_storage::config::ProviderProfile;
 use uare_storage::db::{
     ChatDb, Conversation, DreamState, MemoryRevision, Message, MessageToolCall, UsageSummary,
 };
@@ -53,6 +56,15 @@ const STREAM_EVENT: &str = "uare://stream";
 const UNREAD_CLEARED_EVENT: &str = "uare://unread_cleared";
 const NOTIFY_SOUND_EVENT: &str = "uare://notify_sound";
 const MEMORY_UPDATED_EVENT: &str = "uare://memory_updated";
+/// 前端 `constants/providers.ts` 中登记的已知服务商 ID（用于枚举已存密钥）。
+const KNOWN_PROVIDER_PRESETS: &[&str] = &[
+    "deepseek",
+    "ark",
+    "siliconflow",
+    "nvidia",
+    "openai",
+    "custom",
+];
 
 fn msg(err: StorageError) -> String {
     match err {
@@ -395,7 +407,7 @@ pub async fn run_dream_now(
     if cfg.provider.base_url.trim().is_empty() || cfg.provider.model.trim().is_empty() {
         return Err("还没配置好模型，先去设置里把模型连上，再回来整理记忆。".to_string());
     }
-    let api_key = match vault::load_api_key() {
+    let api_key = match vault::load_active_provider_api_key(&cfg.provider.preset) {
         Ok(Some(key)) if !key.trim().is_empty() => key,
         _ => return Err("还没填访问密钥，先去设置里把模型连上，再回来整理记忆。".to_string()),
     };
@@ -447,7 +459,7 @@ pub(crate) fn spawn_auto_dream(app: AppHandle) {
         if cfg.provider.base_url.trim().is_empty() || cfg.provider.model.trim().is_empty() {
             return;
         }
-        let api_key = match vault::load_api_key() {
+        let api_key = match vault::load_active_provider_api_key(&cfg.provider.preset) {
             Ok(Some(key)) if !key.trim().is_empty() => key,
             _ => return,
         };
@@ -600,7 +612,7 @@ pub fn get_bootstrap_state(state: State<'_, crate::AppState>) -> Result<Bootstra
     );
     Ok(BootstrapState {
         initialized,
-        has_api_key: vault::has_api_key(),
+        has_api_key: vault::has_active_provider_api_key(&cfg.provider.preset),
         data_dir: paths.data_dir.display().to_string(),
         is_portable: paths.is_portable,
         active_agent_id: cfg.active.agent_id.clone(),
@@ -697,6 +709,68 @@ pub fn update_agent_name(agent_id: String, name: String) -> Result<AgentMeta, St
 #[tauri::command]
 pub fn clear_api_key() -> Result<(), String> {
     vault::delete_api_key().map_err(msg)
+}
+
+#[derive(Serialize)]
+pub struct ProviderProfilesView {
+    saved_presets: Vec<String>,
+    profiles: BTreeMap<String, ProviderProfile>,
+}
+
+#[derive(Serialize)]
+pub struct ClearKeyResult {
+    cleared_preset: String,
+    saved_presets: Vec<String>,
+    all_cleared: bool,
+}
+
+fn saved_presets_for(cfg: &Config) -> Vec<String> {
+    vault::list_saved_presets(KNOWN_PROVIDER_PRESETS, &cfg.provider.preset)
+}
+
+/// 返回已存密钥的服务商列表与各服务商上次保存的地址/模型（旧配置无 profiles 时补当前活跃项）。
+#[tauri::command]
+pub fn get_provider_profiles() -> Result<ProviderProfilesView, String> {
+    let paths = AppPaths::resolve();
+    let cfg = load_config(&paths.data_dir).map_err(msg)?;
+    let mut profiles = cfg.provider_profiles.clone();
+    let active = vault::normalize_preset(&cfg.provider.preset);
+    profiles.entry(active).or_insert_with(|| ProviderProfile {
+        base_url: cfg.provider.base_url.clone(),
+        model: cfg.provider.model.clone(),
+    });
+    let saved_presets = saved_presets_for(&cfg);
+    Ok(ProviderProfilesView {
+        saved_presets,
+        profiles,
+    })
+}
+
+/// 读取本地已存密钥动态拉取模型列表；无密钥或请求失败都返回空列表，由前端静默退回静态清单。
+#[tauri::command]
+pub async fn list_provider_models(preset: String, base_url: String) -> Result<Vec<String>, String> {
+    let api_key = match vault::load_provider_api_key(&preset) {
+        Ok(Some(key)) if !key.trim().is_empty() => key,
+        _ => return Ok(Vec::new()),
+    };
+    match engine_list_provider_models(&base_url, &api_key).await {
+        Ok(models) => Ok(models),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+/// 仅删除指定服务商的本地密钥；只有当所有已知服务商都不再有密钥时 all_cleared 才为 true。
+#[tauri::command]
+pub fn clear_provider_api_key(preset: String) -> Result<ClearKeyResult, String> {
+    let paths = AppPaths::resolve();
+    let cfg = load_config(&paths.data_dir).map_err(msg)?;
+    vault::delete_provider_api_key(&preset).map_err(msg)?;
+    let saved_presets = saved_presets_for(&cfg);
+    Ok(ClearKeyResult {
+        cleared_preset: vault::normalize_preset(&preset),
+        all_cleared: saved_presets.is_empty(),
+        saved_presets,
+    })
 }
 
 #[tauri::command]
@@ -1426,7 +1500,7 @@ fn prepare_generation(
         .ok_or_else(missing_conversation)?;
     agent_for_conversation(data_dir, &conversation)?;
     let cfg = load_config(data_dir).map_err(graceful)?;
-    let api_key = match vault::load_api_key() {
+    let api_key = match vault::load_active_provider_api_key(&cfg.provider.preset) {
         Ok(Some(key)) if !key.trim().is_empty() => key,
         Ok(_) => {
             return Err(ErrorGraceful {
@@ -1668,7 +1742,10 @@ fn spawn_memory_extraction(app: AppHandle, conversation_id: String, assistant_me
             let state = app.state::<crate::AppState>();
             state.db.clone()
         };
-        let api_key = match vault::load_api_key() {
+        let Ok(cfg) = load_config(&data_dir) else {
+            return;
+        };
+        let api_key = match vault::load_active_provider_api_key(&cfg.provider.preset) {
             Ok(Some(key)) if !key.trim().is_empty() => key,
             _ => return,
         };
