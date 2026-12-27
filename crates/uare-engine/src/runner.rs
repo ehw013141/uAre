@@ -338,7 +338,7 @@ impl ToolExecutor for RunnerToolBridge {
     fn is_parallel_safe(&self, name: &str) -> bool {
         if !matches!(
             name,
-            "list_dir" | "read_file" | "search_text" | "fetch_url" | "read_skill"
+            "list_dir" | "read_file" | "search_text" | "fetch_url" | "read_skill" | "recall"
         ) {
             return false;
         }

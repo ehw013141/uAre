@@ -163,7 +163,7 @@ fn parse_line(line: &str) -> Option<NoteItem> {
     let body = trimmed
         .strip_prefix("- ")
         .or_else(|| trimmed.strip_prefix("• "))
-        .or_else(|| trimmed.strip_prefix('*'))
+        .or_else(|| trimmed.strip_prefix("* "))
         .map(str::trim)?;
     if body.is_empty() {
         return None;
@@ -531,13 +531,10 @@ pub fn search_notes(
             })
             .collect());
     }
-    let mut scored: Vec<(usize, usize, NoteSearchHit)> = Vec::new();
-    let mut order_seen: usize = 0;
+    let mut scored: Vec<(usize, String, usize, NoteSearchHit)> = Vec::new();
     for kind in kinds {
         let items = read_notes(data_dir, agent_id, kind)?;
-        let total = items.len();
         for (idx, item) in items.into_iter().enumerate() {
-            order_seen += 1;
             let haystack = format!("{} {}", item.date, item.text).to_lowercase();
             let matched = tokens
                 .iter()
@@ -546,11 +543,12 @@ pub fn search_notes(
             if matched == 0 {
                 continue;
             }
-            // 命中词数优先，其次越新的条目（越靠后）越靠前。
-            let recency = idx + 1;
+            // 命中词数优先，其次按条目日期、页内下标越新的越靠前；
+            // 这样条目堆得多的旧本子不会压过条目少但更新、更贴题的新本子。
             scored.push((
                 matched,
-                order_seen + recency * 1000,
+                item.date.clone(),
+                idx,
                 NoteSearchHit {
                     kind: kind.as_str().to_string(),
                     date: item.date,
@@ -559,11 +557,15 @@ pub fn search_notes(
             ));
         }
     }
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
     Ok(scored
         .into_iter()
         .take(limit)
-        .map(|(_, _, hit)| hit)
+        .map(|(_, _, _, hit)| hit)
         .collect())
 }
 
@@ -872,6 +874,49 @@ mod tests {
 
         let all_empty = search_notes(&data_dir, "default", "all", "", 5).unwrap();
         assert!(all_empty.is_empty());
+    }
+
+    #[test]
+    fn parse_line_does_not_treat_bold_markdown_as_list_item() {
+        assert!(parse_line("**加粗的行**").is_none());
+        assert!(parse_line("**加粗** 普通文字").is_none());
+        let starred = parse_line("* [2026-12-27] 星号列表项").unwrap();
+        assert_eq!(starred.date, "2026-12-27");
+        assert_eq!(starred.text, "星号列表项");
+        let dashed = parse_line("- 普通列表项").unwrap();
+        assert_eq!(dashed.text, "普通列表项");
+    }
+
+    #[test]
+    fn search_across_pages_prefers_newer_date_over_more_items() {
+        let (_dir, data_dir, db, conv, msg_id) = env("search-date");
+        for idx in 0..30 {
+            apply_note_op_and_record(
+                &data_dir,
+                &db,
+                "default",
+                &conv,
+                msg_id,
+                NoteKind::Journal,
+                &add_op(&format!("[2026-01-{:02}] 咖啡旧事 {idx}", (idx % 28) + 1)),
+                "2026-12-27",
+            )
+            .unwrap();
+        }
+        apply_note_op_and_record(
+            &data_dir,
+            &db,
+            "default",
+            &conv,
+            msg_id,
+            NoteKind::Lessons,
+            &add_op("[2026-12-20] 咖啡机清洗时间要记住"),
+            "2026-12-27",
+        )
+        .unwrap();
+        let hits = search_notes(&data_dir, "default", "all", "咖啡", 5).unwrap();
+        assert_eq!(hits[0].kind, "lessons");
+        assert_eq!(hits[0].date, "2026-12-20");
     }
 
     #[test]

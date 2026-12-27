@@ -118,6 +118,27 @@ pub struct FileAuditLog {
     pub created_at: i64,
 }
 
+/// 桌面版 Dream 复盘游标：每个伙伴记录上次整理到的消息 ID、日期与总结。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DreamState {
+    pub agent_id: String,
+    pub last_message_id: i64,
+    pub last_dream_day: String,
+    pub last_summary: String,
+    pub updated_at: i64,
+}
+
+/// Dream 复盘采集用到的对话消息行（含所属会话标题）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DreamMessageRow {
+    pub id: i64,
+    pub conversation_id: String,
+    pub conversation_title: String,
+    pub role: String,
+    pub content: String,
+    pub created_at: i64,
+}
+
 /// 单个统计窗口的用量桶（今日 / 近 7 天 / 累计共用同一结构）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UsageBucket {
@@ -495,6 +516,14 @@ CREATE TABLE IF NOT EXISTS file_audit_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_file_audit_path ON file_audit_logs(file_path, created_at);
+
+CREATE TABLE IF NOT EXISTS dream_state (
+    agent_id TEXT PRIMARY KEY,
+    last_message_id INTEGER NOT NULL DEFAULT 0,
+    last_dream_day TEXT NOT NULL DEFAULT '',
+    last_summary TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL
+);
 "#;
 
 const CONVERSATION_SELECT: &str = "SELECT c.id, c.agent_id, c.agent_name, c.title, c.last_message_preview, c.pinned, c.created_at, c.updated_at, c.unread_count, c.parent_conversation_id, c.forked_from_message_id, p.title FROM conversations c LEFT JOIN conversations p ON p.id = c.parent_conversation_id";
@@ -1178,17 +1207,22 @@ impl ChatDb {
         if query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        let tokens: Vec<&str> = query.split_whitespace().collect();
         let conn = self.conn()?;
-        let escaped = query
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%{escaped}%");
         let mut hits = Vec::new();
-        if query.chars().count() >= 3 {
-            let phrase = format!("\"{}\"", query.replace('"', "\"\""));
-            let mut stmt = conn.prepare(
-                "SELECT m.id, m.conversation_id, c.title, m.role, m.created_at, m.content
+        let select_cols =
+            "SELECT m.id, m.conversation_id, c.title, m.role, m.created_at, m.content";
+        // 空格分隔多词：所有词都足够长时拼为 FTS5 多词 AND 查询（短语各自加引号），
+        // 否则回退逐词 LIKE AND（ESCAPE 反斜杠），保证短词也能稳定命中。
+        let all_long = tokens.iter().all(|token| token.chars().count() >= 3);
+        if all_long {
+            let phrase = tokens
+                .iter()
+                .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut stmt = conn.prepare(&format!(
+                "{select_cols}
                  FROM messages_fts
                  JOIN messages m ON m.id = messages_fts.rowid
                  JOIN conversations c ON c.id = m.conversation_id
@@ -1196,8 +1230,8 @@ impl ChatDb {
                    AND c.agent_id = ?2
                    AND m.conversation_id != ?3
                  ORDER BY m.created_at DESC, m.id DESC
-                 LIMIT ?4",
-            )?;
+                 LIMIT ?4"
+            ))?;
             let rows = stmt.query_map(
                 params![phrase, agent_id, exclude_conversation_id, limit as i64],
                 |row| {
@@ -1223,29 +1257,43 @@ impl ChatDb {
                 });
             }
         } else {
-            let mut stmt = conn.prepare(
-                "SELECT m.id, m.conversation_id, c.title, m.role, m.created_at, m.content
+            let mut clauses = Vec::new();
+            let mut values: Vec<rusqlite::types::Value> = vec![
+                agent_id.to_string().into(),
+                exclude_conversation_id.to_string().into(),
+            ];
+            for token in &tokens {
+                let escaped = token
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                values.push(format!("%{escaped}%").into());
+                clauses.push(format!("m.content LIKE ?{} ESCAPE '\\'", values.len()));
+            }
+            values.push((limit as i64).into());
+            let sql = format!(
+                "{select_cols}
                  FROM messages m
                  JOIN conversations c ON c.id = m.conversation_id
-                 WHERE m.content LIKE ?1 ESCAPE '\\'
-                   AND c.agent_id = ?2
-                   AND m.conversation_id != ?3
+                 WHERE c.agent_id = ?1
+                   AND m.conversation_id != ?2
+                   AND {}
                  ORDER BY m.created_at DESC, m.id DESC
-                 LIMIT ?4",
-            )?;
-            let rows = stmt.query_map(
-                params![pattern, agent_id, exclude_conversation_id, limit as i64],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, String>(5)?,
-                    ))
-                },
-            )?;
+                 LIMIT ?{}",
+                clauses.join(" AND "),
+                values.len()
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?;
             for row in rows {
                 let (id, conv_id, title, role, created_at, content) = row?;
                 hits.push(HistorySearchHit {
@@ -1259,6 +1307,94 @@ impl ChatDb {
             }
         }
         Ok(hits)
+    }
+
+    /// 读取伙伴的 Dream 复盘游标；无记录时返回默认值（`last_message_id = 0`）。
+    pub fn get_dream_state(&self, agent_id: &str) -> Result<DreamState, StorageError> {
+        let conn = self.conn()?;
+        let found = conn
+            .query_row(
+                "SELECT agent_id, last_message_id, last_dream_day, last_summary, updated_at
+                 FROM dream_state WHERE agent_id = ?1",
+                params![agent_id],
+                |row| {
+                    Ok(DreamState {
+                        agent_id: row.get(0)?,
+                        last_message_id: row.get(1)?,
+                        last_dream_day: row.get(2)?,
+                        last_summary: row.get(3)?,
+                        updated_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(found.unwrap_or_else(|| DreamState {
+            agent_id: agent_id.to_string(),
+            last_message_id: 0,
+            last_dream_day: String::new(),
+            last_summary: String::new(),
+            updated_at: 0,
+        }))
+    }
+
+    /// 写入或更新伙伴的 Dream 复盘游标。
+    pub fn upsert_dream_state(
+        &self,
+        agent_id: &str,
+        last_message_id: i64,
+        last_dream_day: &str,
+        last_summary: &str,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO dream_state (agent_id, last_message_id, last_dream_day, last_summary, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(agent_id) DO UPDATE SET
+                last_message_id = ?2,
+                last_dream_day = ?3,
+                last_summary = ?4,
+                updated_at = ?5",
+            params![agent_id, last_message_id, last_dream_day, last_summary, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// 采集 Dream 候选消息：该伙伴 `id > after_message_id` 的 user/assistant 非空消息，
+    /// 取最近 `limit` 条后翻转回时间正序（新对话优先且时间正序返回）。
+    pub fn list_messages_for_dream(
+        &self,
+        agent_id: &str,
+        after_message_id: i64,
+        limit: usize,
+    ) -> Result<Vec<DreamMessageRow>, StorageError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.conversation_id, c.title, m.role, m.content, m.created_at
+             FROM messages m
+             JOIN conversations c ON c.id = m.conversation_id
+             WHERE c.agent_id = ?1
+               AND m.id > ?2
+               AND m.role IN ('user', 'assistant')
+               AND TRIM(m.content) != ''
+             ORDER BY m.id DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![agent_id, after_message_id, limit as i64], |row| {
+            Ok(DreamMessageRow {
+                id: row.get(0)?,
+                conversation_id: row.get(1)?,
+                conversation_title: row.get(2)?,
+                role: row.get(3)?,
+                content: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?;
+        let mut out = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        out.reverse();
+        Ok(out)
     }
 
     pub fn get_revision(&self, id: &str) -> Result<Option<MemoryRevision>, StorageError> {
@@ -2698,6 +2834,132 @@ mod tests {
             .search_agent_history("default", &current.id, "不存在的词", 8)
             .unwrap();
         assert!(none.is_empty());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_agent_history_supports_multi_word_queries() {
+        let dir = temp_dir("history-multiword");
+        let db = ChatDb::open(&dir).unwrap();
+        let old = db.create_conversation("default", "小芽", "").unwrap();
+        db.add_user_message(&old.id, "下周三去做牙医复查，记得带白色病历本", "小芽")
+            .unwrap();
+        db.add_user_message(&old.id, "下周三去公园散步", "小芽")
+            .unwrap();
+        let current = db.create_conversation("default", "小芽", "新对话").unwrap();
+
+        // 所有词都不少于 3 字符：拼成 FTS5 多词 AND 查询。
+        let hits = db
+            .search_agent_history("default", &current.id, "牙医复查 白色病历", 8)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].snippet.contains("牙医复查"));
+        assert!(db
+            .search_agent_history("default", &current.id, "牙医复查 绿色病历", 8)
+            .unwrap()
+            .is_empty());
+
+        // 含短词（< 3 字符）：回退逐词 LIKE AND 查询。
+        let short_hits = db
+            .search_agent_history("default", &current.id, "牙医 白色", 8)
+            .unwrap();
+        assert_eq!(short_hits.len(), 1);
+        assert!(db
+            .search_agent_history("default", &current.id, "牙医 绿色", 8)
+            .unwrap()
+            .is_empty());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dream_state_round_trips_with_defaults() {
+        let dir = temp_dir("dream-state");
+        let db = ChatDb::open(&dir).unwrap();
+        let initial = db.get_dream_state("default").unwrap();
+        assert_eq!(initial.agent_id, "default");
+        assert_eq!(initial.last_message_id, 0);
+        assert_eq!(initial.last_dream_day, "");
+        assert_eq!(initial.last_summary, "");
+        assert_eq!(initial.updated_at, 0);
+
+        db.upsert_dream_state("default", 42, "2026-12-27", "整理完成")
+            .unwrap();
+        let saved = db.get_dream_state("default").unwrap();
+        assert_eq!(saved.last_message_id, 42);
+        assert_eq!(saved.last_dream_day, "2026-12-27");
+        assert_eq!(saved.last_summary, "整理完成");
+        assert!(saved.updated_at > 0);
+
+        db.upsert_dream_state("default", 77, "2026-12-28", "第二次")
+            .unwrap();
+        let updated = db.get_dream_state("default").unwrap();
+        assert_eq!(updated.last_message_id, 77);
+        assert_eq!(updated.last_dream_day, "2026-12-28");
+        assert_eq!(updated.last_summary, "第二次");
+        // 其他伙伴互不影响。
+        assert_eq!(db.get_dream_state("other").unwrap().last_message_id, 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_messages_for_dream_filters_and_orders() {
+        let dir = temp_dir("dream-msgs");
+        let db = ChatDb::open(&dir).unwrap();
+        let old = db.create_conversation("default", "小芽", "").unwrap();
+        let (m1, _) = db.add_user_message(&old.id, "旧消息", "小芽").unwrap();
+        let other = db.create_conversation("other", "别人", "").unwrap();
+        db.add_user_message(&other.id, "别的伙伴的消息", "别人")
+            .unwrap();
+        let later = db.create_conversation("default", "小芽", "").unwrap();
+        let (m2, _) = db.add_user_message(&later.id, "新消息", "小芽").unwrap();
+        let (m3, _, _) = db
+            .add_assistant_message(&later.id, "助手回复", false)
+            .unwrap();
+        {
+            let conn = db.conn().unwrap();
+            conn.execute(
+                "INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?1, 'tool', '{\"tool\":true}', 1)",
+                params![later.id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?1, 'user', '   ', 1)",
+                params![later.id],
+            )
+            .unwrap();
+        }
+
+        let all = db.list_messages_for_dream("default", 0, 50).unwrap();
+        let ids: Vec<i64> = all.iter().map(|row| row.id).collect();
+        assert_eq!(ids, vec![m1.id, m2.id, m3.id]);
+        assert!(all
+            .iter()
+            .all(|row| row.role == "user" || row.role == "assistant"));
+        assert_eq!(all[0].conversation_title, "旧消息");
+        assert_eq!(all[2].conversation_title, "新消息");
+        assert!(all.iter().all(|row| row.created_at > 0));
+
+        let limited = db.list_messages_for_dream("default", 0, 2).unwrap();
+        assert_eq!(
+            limited.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![m2.id, m3.id]
+        );
+        let after = db.list_messages_for_dream("default", m1.id, 50).unwrap();
+        assert_eq!(
+            after.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![m2.id, m3.id]
+        );
+        assert!(db
+            .list_messages_for_dream("default", m3.id, 50)
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .list_messages_for_dream("default", 0, 0)
+            .unwrap()
+            .is_empty());
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

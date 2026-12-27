@@ -168,6 +168,22 @@ export interface MemoryState {
   auto_remember: boolean;
 }
 
+export interface DreamState {
+  agent_id: string;
+  last_message_id: number;
+  last_dream_day: string;
+  last_summary: string;
+  updated_at: number;
+}
+
+export interface DreamOutcome {
+  ran: boolean;
+  memory_changed: boolean;
+  notes_changed: number;
+  summary: string;
+  state: DreamState;
+}
+
 export interface UsageBucket {
   prompt_tokens: number;
   completion_tokens: number;
@@ -390,6 +406,8 @@ export const api = {
     }),
   setAutoRemember: (enabled: boolean) =>
     invoke<boolean>("set_auto_remember", { enabled }),
+  dreamState: (agentId: string) => invoke<DreamState>("get_dream_state", { agentId }),
+  runDreamNow: (agentId: string) => invoke<DreamOutcome>("run_dream_now", { agentId }),
   memoryRevisions: (conversationId: string) =>
     invoke<MemoryRevision[]>("get_memory_revisions", { conversationId }),
   undoMemoryRevision: (revisionId: string) =>

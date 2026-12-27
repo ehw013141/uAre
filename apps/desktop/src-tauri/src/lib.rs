@@ -105,6 +105,7 @@ pub fn run() {
             tray::refresh_tray(app.handle(), total_unread);
             app.manage(updater::UpdateManager::new());
             updater::spawn_initial_check(app.handle().clone());
+            commands::spawn_auto_dream(app.handle().clone());
             let _ = app
                 .handle()
                 .global_shortcut()
@@ -207,6 +208,8 @@ pub fn run() {
             commands::save_agent_notes,
             commands::save_memory,
             commands::set_auto_remember,
+            commands::get_dream_state,
+            commands::run_dream_now,
             commands::get_memory_revisions,
             commands::undo_memory_revision,
             commands::get_tool_calls,

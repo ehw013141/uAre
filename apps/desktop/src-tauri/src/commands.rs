@@ -8,6 +8,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use tokio_util::sync::CancellationToken;
+use uare_engine::dream::{self, DreamOutcome};
 use uare_engine::runner::{
     self, ApprovalGate, ApprovalRequest, PersistDecision, PreparedTurn, RunnerHooks, RunnerPhase,
     ToolStepEvent,
@@ -22,7 +23,7 @@ use uare_storage::agents::{
 };
 use uare_storage::attachments::{self, StagedAttachment, StagedBlob};
 use uare_storage::db::{
-    ChatDb, Conversation, MemoryRevision, Message, MessageToolCall, UsageSummary,
+    ChatDb, Conversation, DreamState, MemoryRevision, Message, MessageToolCall, UsageSummary,
 };
 use uare_storage::memory::{self, MemoryDoc, MEMORY_SOFT_LIMIT};
 use uare_storage::notes::{self, NoteItem, NoteKind};
@@ -372,6 +373,94 @@ pub fn set_auto_remember(enabled: bool) -> Result<bool, String> {
     let paths = AppPaths::resolve();
     storage_update_auto_remember(&paths.data_dir, enabled).map_err(msg)?;
     Ok(enabled)
+}
+
+/// 桌面版 Dream 复盘：读取当前伙伴的整理游标。
+#[tauri::command]
+pub fn get_dream_state(
+    state: State<'_, crate::AppState>,
+    agent_id: String,
+) -> Result<DreamState, String> {
+    state.db.get_dream_state(&agent_id).map_err(msg)
+}
+
+/// 桌面版 Dream 复盘：手动触发一次整理（不受跨自然日与 6 轮门槛限制）。
+#[tauri::command]
+pub async fn run_dream_now(
+    state: State<'_, crate::AppState>,
+    agent_id: String,
+) -> Result<DreamOutcome, String> {
+    let paths = AppPaths::resolve();
+    let cfg = load_config(&paths.data_dir).map_err(msg)?;
+    if cfg.provider.base_url.trim().is_empty() || cfg.provider.model.trim().is_empty() {
+        return Err("还没配置好模型，先去设置里把模型连上，再回来整理记忆。".to_string());
+    }
+    let api_key = match vault::load_api_key() {
+        Ok(Some(key)) if !key.trim().is_empty() => key,
+        _ => return Err("还没填访问密钥，先去设置里把模型连上，再回来整理记忆。".to_string()),
+    };
+    let db = state.db.clone();
+    dream::run_dream(
+        &paths.data_dir,
+        &db,
+        &agent_id,
+        &cfg.provider.base_url,
+        &cfg.provider.model,
+        &api_key,
+    )
+    .await
+}
+
+/// 启动后延迟 8 秒静默跑一次 Dream 复盘（错开启动与 5 秒更新检查），失败不打扰用户。
+pub(crate) fn spawn_auto_dream(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+        let paths = AppPaths::resolve();
+        let Ok(cfg) = load_config(&paths.data_dir) else {
+            return;
+        };
+        let agent_id = cfg.active.agent_id.clone();
+        let db = match app.try_state::<crate::AppState>() {
+            Some(state) => state.db.clone(),
+            None => return,
+        };
+        let (today, _) = runner::local_usage_dates();
+        let Ok(dream_state) = db.get_dream_state(&agent_id) else {
+            return;
+        };
+        let Ok(rows) = db.list_messages_for_dream(
+            &agent_id,
+            dream_state.last_message_id,
+            dream::DREAM_COLLECT_LIMIT,
+        ) else {
+            return;
+        };
+        let new_user_rounds = rows.iter().filter(|row| row.role == "user").count();
+        if !dream::should_auto_dream(
+            cfg.memory.auto_remember,
+            &dream_state,
+            &today,
+            new_user_rounds,
+        ) {
+            return;
+        }
+        if cfg.provider.base_url.trim().is_empty() || cfg.provider.model.trim().is_empty() {
+            return;
+        }
+        let api_key = match vault::load_api_key() {
+            Ok(Some(key)) if !key.trim().is_empty() => key,
+            _ => return,
+        };
+        let _ = dream::run_dream(
+            &paths.data_dir,
+            &db,
+            &agent_id,
+            &cfg.provider.base_url,
+            &cfg.provider.model,
+            &api_key,
+        )
+        .await;
+    });
 }
 
 #[tauri::command]

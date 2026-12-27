@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { api, errorText, type AgentNoteItem, type MemoryState } from "../api";
+import { api, errorText, type AgentNoteItem, type DreamState, type MemoryState } from "../api";
 
 const props = defineProps<{
   active: boolean;
@@ -62,6 +62,8 @@ const categories: CategoryDef[] = [
 
 const activeTab = ref<DrawerTab>("memory");
 const memory = ref<MemoryState | null>(null);
+const dreamState = ref<DreamState | null>(null);
+const dreaming = ref(false);
 const loading = ref(false);
 const saving = ref(false);
 const editingKey = ref("");
@@ -95,6 +97,7 @@ async function load() {
   loading.value = true;
   try {
     memory.value = await api.memory(props.agentId);
+    dreamState.value = await api.dreamState(props.agentId);
   } catch (err) {
     emit("toast", errorText(err));
   } finally {
@@ -171,6 +174,24 @@ async function toggleAuto() {
     memory.value = { ...memory.value, auto_remember: saved };
   } catch (err) {
     emit("toast", errorText(err));
+  }
+}
+
+async function runDream() {
+  if (dreaming.value || saving.value || !props.agentId) return;
+  dreaming.value = true;
+  try {
+    const outcome = await api.runDreamNow(props.agentId);
+    dreamState.value = outcome.state;
+    emit("toast", outcome.ran ? `整理完成：${outcome.summary}` : outcome.summary);
+    if (outcome.ran) {
+      await load();
+      if (currentNoteKind.value) await loadNotes(currentNoteKind.value);
+    }
+  } catch (err) {
+    emit("toast", errorText(err));
+  } finally {
+    dreaming.value = false;
   }
 }
 
@@ -384,6 +405,20 @@ function onNoteAddKeydown(event: KeyboardEvent) {
               class="absolute top-0.5 left-0.5 h-5 w-5 rounded-[var(--radius-xs)] bg-white shadow transition-transform"
               :class="memory.auto_remember ? 'translate-x-5' : 'translate-x-0'"
             ></span>
+          </button>
+        </div>
+
+        <div class="mt-2 flex items-center justify-between gap-2 border-t border-line pt-2">
+          <span class="min-w-0 truncate text-[10px] text-muted">
+            <template v-if="dreamState?.last_dream_day">上次整理：{{ dreamState.last_dream_day }}</template>
+          </span>
+          <button
+            type="button"
+            class="shrink-0 rounded-[var(--radius-sm)] px-2 py-0.5 text-[11px] text-accent transition-colors hover:bg-canvas disabled:opacity-50"
+            :disabled="dreaming || saving"
+            @click="runDream"
+          >
+            {{ dreaming ? "整理中…" : "整理复盘" }}
           </button>
         </div>
       </div>
