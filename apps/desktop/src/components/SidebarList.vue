@@ -414,7 +414,7 @@ defineExpose({ closeOverlay });
       </button>
     </div>
 
-    <div class="flex shrink-0 items-center px-2.5 py-2">
+    <div class="flex shrink-0 items-center px-2.5 pt-2 pb-3">
       <button
         type="button"
         class="relative flex h-8 w-8 items-center justify-center rounded-[var(--radius-sm)] text-muted transition-colors hover:bg-[var(--surface-hover)] hover:text-ink"

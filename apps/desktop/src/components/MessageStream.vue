@@ -400,7 +400,7 @@ defineExpose({ scrollToBottom });
           v-else
           class="flex min-w-0 max-w-[78%] flex-col items-end gap-1.5 rounded-[var(--radius-md)] rounded-tr-[4px] bg-accent px-3.5 py-2.5 text-[14px] leading-relaxed whitespace-pre-wrap text-white"
         >
-          <div v-if="(message.attachments ?? []).some((item) => item.kind === 'image')" class="flex flex-wrap justify-end gap-1.5">
+          <div v-if="(message.attachments ?? []).some((item) => item.kind === 'image')" class="flex max-w-full flex-wrap justify-end gap-1.5">
             <template v-for="item in message.attachments ?? []" :key="item.id">
               <img
                 v-if="item.kind === 'image'"
@@ -411,7 +411,7 @@ defineExpose({ scrollToBottom });
               />
             </template>
           </div>
-          <div v-if="(message.attachments ?? []).some((item) => item.kind !== 'image')" class="flex flex-wrap justify-end gap-1.5">
+          <div v-if="(message.attachments ?? []).some((item) => item.kind !== 'image')" class="flex max-w-full flex-wrap justify-end gap-1.5">
             <span
               v-for="item in (message.attachments ?? []).filter((entry) => entry.kind !== 'image')"
               :key="item.id"
@@ -421,7 +421,7 @@ defineExpose({ scrollToBottom });
               <span class="truncate">{{ item.original_name }}</span>
             </span>
           </div>
-          <span v-if="message.content">{{ message.content }}</span>
+          <span v-if="message.content" class="min-w-0 max-w-full break-words [overflow-wrap:anywhere]">{{ message.content }}</span>
         </div>
       </div>
       <div

@@ -385,7 +385,7 @@ defineExpose({ clear });
           >
             <svg
               viewBox="0 0 24 24"
-              class="h-[17px] w-[17px]"
+              class="h-4 w-4"
               fill="none"
               stroke="currentColor"
               stroke-width="1.8"
@@ -476,7 +476,7 @@ defineExpose({ clear });
           <button
             v-if="streaming"
             type="button"
-            class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-sm)] border border-line bg-white text-ink transition-colors hover:bg-canvas"
+            class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-transparent text-ink transition-colors hover:bg-[var(--surface-hover)]"
             aria-label="停止生成"
             title="停止生成"
             @click="props.onStop"
@@ -486,7 +486,7 @@ defineExpose({ clear });
           <button
             v-else
             type="button"
-            class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-accent text-white transition-opacity hover:opacity-90 disabled:opacity-40"
+            class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-transparent text-ink transition-colors hover:bg-[var(--surface-hover)] disabled:text-muted/45 disabled:hover:bg-transparent"
             aria-label="发送"
             :disabled="!canSend"
             @click="send"
