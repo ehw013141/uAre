@@ -273,6 +273,21 @@ pub fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "run_script",
+                "description": "在本地只读 JS 沙箱里一次性跑一段脚本，批量读取、筛选、统计多个文件/笔记/网页后直接返回精炼结果，避免反复多轮调用单文件工具。脚本里用同步的 uare.list_dir(path?, maxDepth?)、uare.read_file(path, startLine?, endLine?)、uare.search_text(query, path?)、uare.recall(query?, scope?, limit?)、uare.read_skill(name)、uare.fetch_url(url)（单次脚本最多 5 次），可用 console.log 打印日志，用 return 返回结果（对象/数组会自动转 JSON）。示例：const r = uare.read_file('notes.md'); return { len: r.length }; 严禁用于修改文件或执行系统命令。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "string", "description": "要执行的 JavaScript 代码，放在函数体里，可用 return 返回结果"},
+                        "purpose": {"type": "string", "description": "一句话中文用途说明，最多 40 个字"}
+                    },
+                    "required": ["code", "purpose"]
+                }
+            }
+        }),
     ]
 }
 
@@ -415,7 +430,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn ignored_name(name: &str) -> bool {
+pub(crate) fn ignored_name(name: &str) -> bool {
     IGNORED_DIRS.contains(&name)
 }
 
@@ -620,6 +635,44 @@ impl ToolSession {
     pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
         self.cancel = Some(cancel);
         self
+    }
+
+    // ---- PTC 沙箱只读取用入口（见 ptc.rs）：不暴露任何写能力 ----
+
+    pub(crate) fn ptc_cancel(&self) -> CancellationToken {
+        self.cancel.clone().unwrap_or_default()
+    }
+
+    pub(crate) fn ptc_data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub(crate) fn ptc_agent_id(&self) -> &str {
+        &self.agent_id
+    }
+
+    pub(crate) fn ptc_memory_context(&self) -> (Option<ChatDb>, Option<String>) {
+        (self.db.clone(), self.conversation_id.clone())
+    }
+
+    pub(crate) fn ptc_allows_skill(&self, name: &str) -> bool {
+        self.allows_skill(name)
+    }
+
+    /// PTC 路径解析：复用 `resolve_tool_path` 边界校验，并强制拦截核心数据文件。
+    /// 返回受保护位置时使用内部标记，由 ptc.rs 统一转成中文提示。
+    pub(crate) fn ptc_resolve_path(&self, raw: Option<&str>) -> Result<PathBuf, String> {
+        ensure_workspace(&self.data_dir, &self.agent_id).map_err(|err| err.to_string())?;
+        let raw = raw
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(".");
+        let path = resolve_tool_path(&self.data_dir, &self.agent_id, self.scope(), raw)
+            .map_err(|err| err.to_string())?;
+        if is_protected_data_path(&self.data_dir, &path) {
+            return Err("__PTC_PROTECTED_DATA_PATH__".to_string());
+        }
+        Ok(path)
     }
 
     pub fn allow_always(&self, tool: &str) -> bool {
@@ -890,6 +943,25 @@ impl ToolSession {
                 // 受控写入但免弹窗：落盘后由回复下方的可撤销小条兜底。
                 planned.needs_approval = false;
             }
+            "run_script" => {
+                let Some(code) = non_empty_arg(args, "code") else {
+                    planned.blocked = Some("请提供要执行的脚本代码。".to_string());
+                    return planned;
+                };
+                if code.chars().count() > crate::ptc::PTC_MAX_CODE_CHARS {
+                    planned.blocked = Some(format!(
+                        "脚本太长了（上限 {} 字符），请精简后再提交。",
+                        crate::ptc::PTC_MAX_CODE_CHARS
+                    ));
+                    return planned;
+                }
+                let Some(purpose) = non_empty_arg(args, "purpose") else {
+                    planned.blocked = Some("请用一句话说明这段脚本的用途。".to_string());
+                    return planned;
+                };
+                planned.target_path = purpose.chars().take(40).collect();
+                planned.needs_approval = false;
+            }
             _ => planned.blocked = Some(format!("没有这个工具：{name}")),
         }
         planned
@@ -900,6 +972,7 @@ impl ToolSession {
         match name {
             "run_shell" => finish(name, self.exec_run_shell(&args).await),
             "fetch_url" => finish(name, self.exec_fetch_url(&args).await),
+            "run_script" => finish(name, self.exec_run_script(&args).await),
             _ => {
                 let session = self.clone();
                 let tool_name = name.to_string();
@@ -1274,6 +1347,29 @@ impl ToolSession {
             summary,
             detail: Some(page.text),
             content,
+            audit: None,
+        })
+    }
+
+    async fn exec_run_script(&self, args: &Value) -> Result<Success, Failure> {
+        let code = non_empty_arg(args, "code")
+            .ok_or_else(|| Failure::failed("请提供要执行的脚本代码。".to_string()))?;
+        let purpose = non_empty_arg(args, "purpose")
+            .ok_or_else(|| Failure::failed("请用一句话说明这段脚本的用途。".to_string()))?
+            .to_string();
+        let outcome = crate::ptc::execute_script(self.clone(), code.to_string())
+            .await
+            .map_err(Failure::failed)?;
+        let code_preview: String = code.chars().take(2_000).collect();
+        let detail = format!(
+            "用途：{purpose}\n统计：{}\n脚本：\n{code_preview}\n输出：\n{}",
+            outcome.summary, outcome.output
+        );
+        Ok(Success {
+            target_path: purpose.chars().take(40).collect(),
+            summary: outcome.summary,
+            detail: Some(detail),
+            content: outcome.output,
             audit: None,
         })
     }
@@ -2138,9 +2234,9 @@ mod tests {
     }
 
     #[test]
-    fn tool_set_grows_to_eleven_with_save_skill() {
+    fn tool_set_grows_to_twelve_with_run_script() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 11);
+        assert_eq!(defs.len(), 12);
         let names: Vec<String> = defs
             .iter()
             .map(|item| item["function"]["name"].as_str().unwrap_or("").to_string())
@@ -2157,6 +2253,7 @@ mod tests {
             "fetch_url",
             "recall",
             "remember",
+            "run_script",
         ] {
             assert!(names.contains(&expected.to_string()), "missing {expected}");
         }

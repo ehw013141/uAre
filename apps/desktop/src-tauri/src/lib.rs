@@ -69,6 +69,10 @@ fn asset_bytes(app: &tauri::AppHandle, path: &str) -> Result<(String, Vec<u8>), 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // 全局单实例：必须注册在最前，重复启动时直接唤起已有主窗口（含托盘/最小化恢复）。
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            tray::show_main_window(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(

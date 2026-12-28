@@ -10,6 +10,7 @@ const HONESTY_SECTION: &str = "# 诚实与边界
 
 - 只用当前已挂载的工具；没实读过的文件、没跑过的命令、没查证过的旧事，不许编造细节。
 - 记忆里没有的旧事、旧坑或备选点子，先调用 recall 查阅，查不到就直说没查到。
+- 需要批量读取、筛选、统计多个文件或交叉比对多条记录/网页时，优先用一次 run_script 在本地算好精炼结果再返回，不要逐个反复调用单文件工具。
 - 用户明确要求记住、修改、删除记忆或记笔记时，必须实际调用 remember 并照工具回执答复，不能不调用就口头答应「已记住」「已删除」。";
 
 pub fn completes_onboarding(agent_id: &str, completed: bool, prior_user_count: i64) -> bool {
@@ -299,6 +300,12 @@ mod tests {
         assert!(model_at < honesty_at && honesty_at < permission_at);
         assert!(prompt.contains("recall"));
         assert!(prompt.contains("remember"));
+        assert!(prompt.contains("run_script"));
+        // run_script 引导语必须稳定落在冷区（诚实与边界段内），不破坏前缀缓存。
+        let honesty_start = prompt.find("# 诚实与边界").unwrap();
+        let run_script_at = prompt.find("run_script").unwrap();
+        assert!(run_script_at > honesty_start);
+        assert!(prompt[honesty_start..run_script_at].contains("需要批量读取"));
         assert!(prompt.contains("不许编造细节") || prompt.contains("不许编造"));
         let _ = fs::remove_dir_all(&dir);
     }

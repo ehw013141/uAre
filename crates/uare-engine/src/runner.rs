@@ -151,6 +151,7 @@ fn running_summary(tool_name: &str, target_path: &str) -> String {
         "delete_file" => "正在删除",
         "run_shell" => "正在执行命令",
         "fetch_url" => "正在查看网页",
+        "run_script" => "正在批量整理",
         "read_skill" => "正在查阅技能",
         "save_skill" => "正在保存技能",
         "recall" => "正在翻笔记本",
@@ -354,6 +355,7 @@ impl ToolExecutor for RunnerToolBridge {
             name,
             "list_dir" | "read_file" | "search_text" | "fetch_url" | "read_skill" | "recall"
         ) {
+            // run_script 故意不在白名单里：沙箱脚本串行执行，避免多脚本叠加内存。
             return false;
         }
         !self.session.policy().needs_approval(name)
@@ -1660,6 +1662,51 @@ mod tests {
         let calls = db.tool_calls(&conversation.id).unwrap();
         assert_eq!(calls.len(), 4);
         assert!(calls.iter().all(|item| item.status == "ok"));
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn run_script_is_serial_with_batch_summary() {
+        let data_dir = temp_data_dir("ptc");
+        let db = ChatDb::open(&data_dir).unwrap();
+        let conversation = db.create_conversation("default", "小满", "ptc").unwrap();
+        let session = ToolSession::new(
+            data_dir.clone(),
+            "default",
+            uare_storage::policy::AgentPolicy::default(),
+            Arc::new(PathLocks::new()),
+        );
+        let bridge = RunnerToolBridge {
+            data_dir: data_dir.clone(),
+            db: db.clone(),
+            conversation_id: conversation.id.clone(),
+            agent_id: "default".to_string(),
+            agent_name: "小满".to_string(),
+            session,
+            hooks: Arc::new(StubHooks::new()),
+            approval_gate: Arc::new(StubGate::new(vec![])),
+            session_write_allowed: AtomicBool::new(false),
+        };
+        assert!(!bridge.is_parallel_safe("run_script"));
+        assert_eq!(
+            running_summary("run_script", "整理笔记"),
+            "正在批量整理 整理笔记…"
+        );
+
+        let root = uare_storage::workspace::workspace_dir(&data_dir, "default");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("notes.md"), "alpha 1\nbeta 2\n").unwrap();
+
+        let result = bridge
+            .run(ToolCallRequest {
+                id: "call-1".to_string(),
+                name: "run_script".to_string(),
+                arguments: r#"{"code":"const t = uare.read_file('notes.md'); return { lines: t.split('\\n').filter(Boolean).length };","purpose":"统计笔记行数"}"#.to_string(),
+            })
+            .await;
+        assert_eq!(result.status, "ok", "{}", result.content);
+        assert_eq!(result.summary, "已批量整理：读取 1 个文件");
+        assert!(result.content.contains("\"lines\":2"), "{}", result.content);
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

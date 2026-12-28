@@ -5,6 +5,7 @@ pub mod dream;
 pub mod memory_extractor;
 pub mod prompt;
 pub mod provider;
+pub mod ptc;
 pub mod runner;
 pub mod sanitizer;
 pub mod shell;

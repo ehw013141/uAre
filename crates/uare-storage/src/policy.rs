@@ -77,8 +77,8 @@ impl GlobalPolicy {
             "run_shell" => self.run_shell,
             // 技能保存无论何种模式都必须由用户当面确认，永不自动放行。
             "save_skill" => ToolPolicyAction::Ask,
-            // 只读免批的 recall 与受控免弹窗的 remember 永不走审批卡。
-            "read_skill" | "recall" | "remember" => ToolPolicyAction::Auto,
+            // 只读免批的 recall、受控免弹窗的 remember 与只读沙箱 run_script 永不走审批卡。
+            "read_skill" | "recall" | "remember" | "run_script" => ToolPolicyAction::Auto,
             _ => ToolPolicyAction::Ask,
         }
     }
@@ -487,6 +487,29 @@ mod tests {
         }
         assert_eq!(hostile.action_for("save_skill"), ToolPolicyAction::Ask);
         assert!(!is_askable_tool("save_skill"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_script_is_always_auto_and_never_askable() {
+        let dir = temp_dir("run-script-auto");
+        let workspace = load_policy(&dir, "default").unwrap();
+        assert_eq!(workspace.action_for("run_script"), ToolPolicyAction::Auto);
+        assert!(!workspace.needs_approval("run_script"));
+
+        set_policy_scope(&dir, "default", PermissionScope::Global).unwrap();
+        let global = load_policy(&dir, "default").unwrap();
+        assert_eq!(global.action_for("run_script"), ToolPolicyAction::Auto);
+        assert!(!global.needs_approval("run_script"));
+
+        // 就算把三个可审批工具都设成「总是允许」，run_script 也依旧不是审批类工具。
+        let mut hostile = GlobalPolicy::default();
+        for tool in ["write_file", "delete_file", "run_shell"] {
+            assert!(hostile.set_always(tool));
+        }
+        assert_eq!(hostile.action_for("run_script"), ToolPolicyAction::Auto);
+        assert!(!is_askable_tool("run_script"));
+        assert!(allow_tool_always(&dir, "default", "run_script").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
